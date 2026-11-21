@@ -1442,7 +1442,7 @@ class ChatUI {
       } else {
         cardId = data.tool;
       }
-      const status = data.skipped === true ? 'skipped' : 'success';
+      const status = data.skipped === true ? 'skipped' : data.success === false ? 'error' : 'success';
       const result = status === 'skipped'
         ? (data.reason || 'Condition evaluated to false')
         : data.result;
@@ -3961,64 +3961,21 @@ class ChatUI {
       return;
     }
     
-    // Build tool cards HTML from pendingTools (supports duplicate tools with unique keys)
-    let toolResultsData = data.data || data || {};
-    toolResultsData = this._flattenWorkflowToolResults(toolResultsData);
-    let toolCardEntries = [];
-    const toolTraceEntries = this._getToolTraceEntries(toolResultsData).filter(entry => entry.result_kind !== 'background_admission');
+    const finalResults = data.data || data || {};
+    const toolResultsData = this._flattenWorkflowToolResults(finalResults);
+    const toolTraceEntries = this._getToolTraceEntries(finalResults)
+      .filter(entry => entry.result_kind !== 'background_admission');
     // Saved messages own their persisted trace. Pending tools belong only to
     // the live turn and may contain cards from an earlier restored message.
-    if (!options.late && !options.fromHistory) this._reconcilePendingToolsWithFinalList(toolsUsed, toolTraceEntries);
-    const pendingToolEntries = options.late || options.fromHistory ? [] : Object.entries(this.pendingTools);
-    if (pendingToolEntries.length > 0) {
-      toolCardEntries = this._getPendingToolCardEntries(toolResultsData, pendingToolEntries, toolTraceEntries);
-    } else if (toolTraceEntries.length > 0) {
-      const toolOccurrenceCounts = {};
-      const successfulToolOccurrenceCounts = {};
-      for (const entry of toolTraceEntries) {
-        const tool = entry.tool;
-        const occurrenceIndex = toolOccurrenceCounts[tool] || 0;
-        toolOccurrenceCounts[tool] = occurrenceIndex + 1;
-        const status = entry.skipped === true
-          ? 'skipped'
-          : entry.ok === false
-            ? 'error'
-            : 'success';
-        const resultOccurrenceIndex = successfulToolOccurrenceCounts[tool] || 0;
-        if (status === 'success') {
-          successfulToolOccurrenceCounts[tool] = resultOccurrenceIndex + 1;
-        }
-        const fallback = status === 'error'
-          ? this._getToolTraceFailureResult(entry)
-          : status === 'skipped'
-            ? this._getToolTraceSkippedResult(entry)
-            : this._getToolTraceSuccessFallback(entry);
-        const toolResult = status === 'success'
-          ? this._getToolResultForOccurrence(
-            toolResultsData,
-            tool,
-            resultOccurrenceIndex,
-            fallback
-          )
-          : fallback;
-        toolCardEntries.push({
-          displayName: tool,
-          label: this._getWorkflowStepLabel(entry),
-          status,
-          result: toolResult,
-          duration: entry.duration_ms ?? null
-        });
-      }
-    } else if (toolsUsed.length > 0) {
-      // Fallback for non-workflow responses
-      const toolOccurrenceCounts = {};
-      for (const tool of toolsUsed) {
-        const occurrenceIndex = toolOccurrenceCounts[tool] || 0;
-        toolOccurrenceCounts[tool] = occurrenceIndex + 1;
-        const toolResult = this._getToolResultForOccurrence(toolResultsData, tool, occurrenceIndex);
-        toolCardEntries.push({displayName: tool, status: 'success', result: toolResult, duration: null});
-      }
-    }
+    const finalCardsById = options.fromHistory
+      ? undefined
+      : this._reconcilePendingToolsWithFinalList(toolsUsed, toolTraceEntries);
+    const pendingToolEntries = options.fromHistory ? [] : Object.entries(this.pendingTools);
+    const toolCardEntries = pendingToolEntries.length
+      ? this._getPendingToolCardEntries(finalResults, pendingToolEntries, finalCardsById)
+      : this._projectToolCardEntries(finalResults, toolTraceEntries.length
+        ? toolTraceEntries.map(entry => this._getToolTraceCard(entry))
+        : toolsUsed.map(toolName => ({toolName, status: 'success', duration: null})));
     const toolCardsHtml = window.assistantMessageRenderer.renderToolCards(
       toolCardEntries,
       entry => this._createToolCardHtml(entry.displayName, entry.status, entry.result, entry.duration, entry.label)
@@ -4359,7 +4316,10 @@ class ChatUI {
       ? ''
       : window.assistantMessageRenderer.renderShoppingFallback(toolResultsData, data);
 
-    const canvasPreview = this._extractCanvasPreview(toolResultsData, data);
+    const workflowCanvasResults = toolTraceEntries
+      .filter(entry => entry.isWorkflowStep && entry.tool === 'canvas' && entry.ok !== false && entry.skipped !== true)
+      .map(entry => entry.workflowResult);
+    const canvasPreview = this._extractCanvasPreview(toolResultsData, data, workflowCanvasResults);
     const canvasPreviewHtml = canvasPreview
       ? this._renderCanvasPreviewHtml(canvasPreview)
       : '';
@@ -4514,24 +4474,9 @@ class ChatUI {
     }
 
     const reconciled = {};
-    const usedCardIds = new Set();
+    const finalCardsById = new Map();
     const orderedEntries = traceEntries.length > 0
-      ? traceEntries.map(entry => ({
-        toolName: entry.tool,
-        status: entry.skipped === true
-          ? 'skipped'
-          : entry.ok === false
-            ? 'error'
-            : 'success',
-        result: entry.skipped === true
-          ? this._getToolTraceSkippedResult(entry)
-          : entry.ok === false
-            ? this._getToolTraceFailureResult(entry)
-            : this._getToolTraceSuccessFallback(entry),
-        args: entry.arguments || {},
-        duration: entry.duration_ms ?? null,
-        workflowStep: entry.workflow_step ?? null
-      }))
+      ? traceEntries.map(entry => this._getToolTraceCard(entry))
       : toolsUsed.map(toolName => ({
         toolName,
         status: 'success',
@@ -4540,21 +4485,24 @@ class ChatUI {
         duration: null
       }));
 
+    const workflowCardIds = new Set(orderedEntries
+      .filter(entry => entry.workflowStep != null)
+      .map(entry => `${entry.toolName}_step${entry.workflowStep}`));
     orderedEntries.forEach((entry, index) => {
       const toolName = entry.toolName;
       const toolQueue = entriesByTool.get(toolName) || [];
       const workflowCardId = entry.workflowStep != null
         ? `${toolName}_step${entry.workflowStep}`
         : null;
-      const workflowCardIndex = workflowCardId
+      // A missing workflow progress event must not consume a direct tool card.
+      const queueIndex = workflowCardId
         ? toolQueue.findIndex(([cardId]) => cardId === workflowCardId)
-        : -1;
-      const queued = workflowCardIndex >= 0
-        ? toolQueue.splice(workflowCardIndex, 1)[0]
-        : toolQueue.shift();
+        : entry.isWorkflowStep
+          ? -1
+          : toolQueue.findIndex(([cardId]) => !workflowCardIds.has(cardId));
+      const queued = queueIndex >= 0 ? toolQueue.splice(queueIndex, 1)[0] : null;
       let cardId = queued?.[0] || `${toolName}_final${index}`;
-      while (usedCardIds.has(cardId)) cardId = `${cardId}_${index}`;
-      usedCardIds.add(cardId);
+      while (finalCardsById.has(cardId)) cardId = `${cardId}_${index}`;
       const toolData = queued?.[1] || {
         toolName,
         status: entry.status,
@@ -4573,16 +4521,18 @@ class ChatUI {
       }
       if (toolData.duration === null || toolData.duration === undefined) toolData.duration = entry.duration;
       reconciled[cardId] = toolData;
+      finalCardsById.set(cardId, entry);
     });
 
     for (const [cardId, toolData] of existingEntries) {
-      if (!usedCardIds.has(cardId)) reconciled[cardId] = toolData;
+      if (!finalCardsById.has(cardId)) reconciled[cardId] = toolData;
     }
 
     this.pendingTools = reconciled;
     if (this.pendingToolMessageId) {
       this.pendingToolsByMessage.set(this.pendingToolMessageId, reconciled);
     }
+    return finalCardsById;
   }
 
   _clearPendingToolsForMessage(messageId) {
@@ -4677,9 +4627,12 @@ class ChatUI {
     return { ...toolResultsData, ...flat };
   }
 
-  _extractCanvasPreview(toolResultsData = {}, data = {}) {
+  _extractCanvasPreview(toolResultsData = {}, data = {}, workflowCanvasResults = []) {
     const rawCanvas = toolResultsData?.canvas ?? data?.canvas;
-    const candidates = Array.isArray(rawCanvas) ? [...rawCanvas].reverse() : [rawCanvas];
+    const candidates = [
+      ...workflowCanvasResults.slice().reverse(),
+      ...(Array.isArray(rawCanvas) ? [...rawCanvas].reverse() : [rawCanvas])
+    ];
 
     const trace = data?._tool_trace || data?.data?._tool_trace;
     if (Array.isArray(trace)) {
@@ -6687,25 +6640,20 @@ class ChatUI {
   }
 
   _getToolResultForOccurrence(toolResultsData, toolName, occurrenceIndex = 0, fallback = null) {
-    const namedResult = toolResultsData && toolResultsData[toolName];
-    if (Array.isArray(namedResult)) {
-      if (occurrenceIndex < namedResult.length) {
-        return namedResult[occurrenceIndex] ?? {};
-      }
-      return namedResult.length > 0 ? (namedResult[namedResult.length - 1] ?? {}) : {};
-    }
-    if (namedResult !== undefined && namedResult !== null) {
-      return namedResult;
-    }
-    if (
-      fallback
-      && typeof fallback === 'object'
-      && !Array.isArray(fallback)
-      && Object.keys(fallback).length === 0
-    ) {
-      return {};
-    }
-    return fallback ?? {};
+    const namedResult = toolResultsData?.[toolName];
+    const results = Array.isArray(namedResult) ? namedResult : [namedResult];
+    // The orchestrator also retains accepted jobs and some failed calls for recovery.
+    const completed = results.filter(result => !(
+      result?.result_kind === 'background_admission'
+      || (result?.status === 'accepted' && result.job_id)
+      || (result?.ok === false && (
+        toolName === 'generate_audio'
+        || (toolName === 'workflow' && result.workflow_started === true)
+        || result.prompt_guard?.content_withheld === true
+      ))
+    ));
+    if (!completed.length) return fallback ?? {};
+    return completed[Math.min(occurrenceIndex, completed.length - 1)] ?? fallback ?? {};
   }
 
   _getWorkflowStepLabel(entry = {}) {
@@ -6714,35 +6662,57 @@ class ChatUI {
     return `Step ${stepNumber} · ${entry.tool}${entry.action ? `.${entry.action}` : ''}`;
   }
 
-  _getPendingToolCardEntries(toolResultsData = {}, pendingToolEntries = Object.entries(this.pendingTools), traceEntries = []) {
-    const toolOccurrenceCounts = {};
-    const successfulToolOccurrenceCounts = {};
-    const workflowLabels = new Map(traceEntries
-      .filter(entry => entry.workflow_step != null)
-      .map(entry => [`${entry.tool}_step${entry.workflow_step}`, this._getWorkflowStepLabel(entry)]));
-    return pendingToolEntries.map(([cardId, toolData]) => {
-      const displayName = toolData.toolName || cardId.replace(/_step\d+$/, '');
-      const occurrenceIndex = toolOccurrenceCounts[displayName] || 0;
-      toolOccurrenceCounts[displayName] = occurrenceIndex + 1;
-      const status = toolData.status || 'success';
-      const resultOccurrenceIndex = successfulToolOccurrenceCounts[displayName] || 0;
-      if (status !== 'error' && status !== 'skipped') {
-        successfulToolOccurrenceCounts[displayName] = resultOccurrenceIndex + 1;
+  _getToolTraceCard(entry) {
+    const isWorkflowStep = entry.isWorkflowStep === true || entry.workflow_step != null;
+    const status = entry.skipped === true ? 'skipped' : entry.ok === false ? 'error' : 'success';
+    const result = status === 'skipped'
+      ? this._getToolTraceSkippedResult(entry)
+      : status === 'error'
+        ? this._getToolTraceFailureResult(entry)
+        : entry.workflowResult ?? this._getToolTraceSuccessFallback(entry);
+    return {
+      toolName: entry.tool,
+      status,
+      result,
+      args: entry.arguments || {},
+      duration: entry.duration_ms ?? null,
+      workflowStep: entry.workflow_step ?? null,
+      label: this._getWorkflowStepLabel(entry),
+      isWorkflowStep
+    };
+  }
+
+  _getPendingToolCardEntries(toolResultsData, pendingToolEntries, finalCardsById = new Map()) {
+    const entries = pendingToolEntries.map(([cardId, toolData]) => {
+      const finalCard = finalCardsById.get(cardId);
+      if (finalCard?.isWorkflowStep) {
+        return { ...finalCard, duration: finalCard.duration ?? toolData.duration };
       }
-      const result = status === 'error' || status === 'skipped'
-        ? (toolData.result ?? {})
-        : this._getToolResultForOccurrence(
-          toolResultsData,
-          displayName,
-          resultOccurrenceIndex,
-          toolData.result
-        );
       return {
-        displayName,
-        label: workflowLabels.get(cardId) || null,
-        status,
-        result,
+        toolName: toolData.toolName || cardId.replace(/_step\d+$/, ''),
+        status: toolData.status || 'success',
+        result: toolData.result,
         duration: toolData.duration
+      };
+    });
+    return this._projectToolCardEntries(toolResultsData, entries);
+  }
+
+  _projectToolCardEntries(toolResultsData, entries) {
+    const directSuccesses = new Map();
+    return entries.map(entry => {
+      const {toolName, status} = entry;
+      let result = entry.result ?? {};
+      // Named result buckets contain direct calls. Workflow items have their
+      // own results, and failed or skipped calls do not use a success slot.
+      if (!entry.isWorkflowStep && status !== 'error' && status !== 'skipped') {
+        const index = directSuccesses.get(toolName) || 0;
+        directSuccesses.set(toolName, index + 1);
+        result = this._getToolResultForOccurrence(toolResultsData, toolName, index, entry.result);
+      }
+      return {
+        displayName: toolName, label: entry.label ?? null, status,
+        result, duration: entry.duration
       };
     });
   }
@@ -6771,18 +6741,22 @@ class ChatUI {
       const argumentsData = entry.arguments && typeof entry.arguments === 'object'
         ? entry.arguments
         : {};
-      const isWorkflowRun = entry.tool === 'workflow' && (
-        entry.workflow_run_started === true || argumentsData.action === 'run'
+      const failed = entry.ok === false;
+      const started = entry.workflow_run_started ?? (
+        failed ? entry.result_data?.workflow_started === true : argumentsData.action === 'run'
       );
-      if (!isWorkflowRun) continue;
+      if (entry.tool !== 'workflow' || !started) continue;
 
-      const requestedWorkflowId = String(argumentsData.workflow_id || '').trim();
-      let workflowIndex = requestedWorkflowId
-        ? unplacedRuns.findIndex(workflow => (
-          String(workflow?.workflow_id || '').trim() === requestedWorkflowId
-        ))
-        : 0;
-      if (workflowIndex < 0 && unplacedRuns.length === 1) workflowIndex = 0;
+      const requestedWorkflowId = String(entry.result_data?.workflow_id || argumentsData.workflow_id || '').trim();
+      // Retained failures have ok:false. An interrupted run can also be incomplete.
+      const matchesOutcome = workflow => (workflow.ok === false) === failed;
+      let workflowIndex = unplacedRuns.findIndex(workflow => matchesOutcome(workflow) && (
+        !requestedWorkflowId || String(workflow.workflow_id || '').trim() === requestedWorkflowId
+      ));
+      // Legacy success traces can name the recipe differently from the one returned.
+      if (workflowIndex < 0 && !failed && unplacedRuns.length === 1 && matchesOutcome(unplacedRuns[0])) {
+        workflowIndex = 0;
+      }
       if (workflowIndex < 0) continue;
 
       const [workflow] = unplacedRuns.splice(workflowIndex, 1);
@@ -6874,6 +6848,8 @@ class ChatUI {
             result_data: outputData.ok === false
               ? this._getHeyGenWorkflowRecovery(step.tool, outputData.recovery || outputData.data)
               : null,
+            isWorkflowStep: true,
+            workflowResult: outputData.data ?? output,
             workflow_step: step.step != null ? `${step.step}_${outputIndex}` : null
           });
         });
@@ -6892,6 +6868,8 @@ class ChatUI {
         result_data: step.ok === false
           ? this._getHeyGenWorkflowRecovery(step.tool, step.recovery || step.data)
           : null,
+        isWorkflowStep: true,
+        workflowResult: step.data,
         workflow_step: step.step ?? null
       });
     }

@@ -492,8 +492,8 @@ def test_legacy_workflow_cards_distinguish_skipped_actions_from_successful_actio
 const fs = require('fs');
 const vm = require('vm');
 const source = fs.readFileSync({json.dumps(str(CHAT_JS))}, 'utf8');
-const start = source.indexOf('  _createToolCardHtml(');
-const end = source.indexOf('  _getToolTraceFailureResult(', start);
+const start = source.indexOf('  _reconcilePendingToolsWithFinalList(');
+const end = source.indexOf('  /**\\n   * Show feedback card', start);
 const classSource = `class WorkflowCardHarness {{\n${{source.slice(start, end)}}\n}}; WorkflowCardHarness;`;
 const sandbox = {{
   window: {{ commandSystem: {{ workflows: {{ radar: {{ steps: [
@@ -535,10 +535,10 @@ if (labels.join('|') !== expected.join('|')) process.exit(2);
 if (!trace[3].skipped || trace[4].skipped || !trace[6].skipped) process.exit(3);
 const card = harness._createToolCardHtml('canvas', 'skipped', trace[3].reason, null, labels[3]);
 if (!card.includes('Step 8 · canvas.create') || !card.includes('⏭ Skipped')) process.exit(4);
-const pending = harness._getPendingToolCardEntries(run, [
-  ['canvas_step8', {{ toolName: 'canvas', status: 'skipped', result: trace[3].reason }}]
-], trace);
-if (pending[0].label !== 'Step 8 · canvas.create') process.exit(6);
+harness.pendingTools = {{canvas_step8: {{ toolName: 'canvas', status: 'skipped', result: trace[3].reason }}}};
+const finalCardsById = harness._reconcilePendingToolsWithFinalList([], trace);
+const pending = harness._getPendingToolCardEntries(run, Object.entries(harness.pendingTools), finalCardsById);
+if (pending[3].label !== 'Step 8 · canvas.create' || pending[3].status !== 'skipped') process.exit(6);
 const savedActionTrace = harness._getWorkflowStepTraceEntries({{
   workflow_id: 'radar', results: [{{ step: 9, tool: 'canvas', action: 'append', ok: true }}]
 }});

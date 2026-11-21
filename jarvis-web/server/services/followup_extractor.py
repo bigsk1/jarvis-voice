@@ -342,6 +342,7 @@ FOLLOWUP_DATA_SKIP_KEYS = frozenset({
     'server_side_tools',
     'experience_id',
     '_tool_trace',
+    '_workflow_tool_aliases',
     '_approval_outcome',
     'background_jobs',  # Web cards can contain live-view bearer URLs; task evidence is projected separately.
     'provider_continuation',
@@ -899,6 +900,139 @@ def workflow_step_tool_results(workflow_data: dict) -> dict:
         add(tool_name, payload, step)
 
     return flattened
+
+
+def _canvas_result_followup(payload: dict, arguments: dict, max_candidates: int) -> dict:
+    # Reuse the Canvas projection with only the request that owns this result.
+    single = {'canvas': payload, '_tool_trace': [{'tool': 'canvas', 'ok': True, 'arguments': arguments}]}
+    return (extract_followup_data(single, max_candidates=max_candidates) or {}).get('canvas', {})
+
+
+def _workflow_canvas_followup(workflow: dict, max_candidates: int) -> tuple[list[dict], int]:
+    receipts = []
+    for step in workflow['results']:
+        if not isinstance(step, dict) or step.get('tool') != 'canvas' or step.get('skipped'):
+            continue
+        outputs = step.get('outputs')
+        is_loop = isinstance(outputs, list) and bool(outputs)
+        for index, receipt in enumerate(outputs if is_loop else [step]):
+            if not isinstance(receipt, dict) or any(
+                receipt.get(flag) for flag in ('skipped', 'cancelled', 'validation_failed')
+            ):
+                continue
+            payload = receipt.get('data', receipt if is_loop else None)
+            payload = payload if isinstance(payload, dict) else {}
+            if payload or receipt.get('ok') is False:
+                receipts.append((step, index if is_loop else None, receipt, payload))
+
+    results = []
+    start = max(0, len(receipts) - max_candidates)
+    for step, iteration, receipt, payload in receipts[start:]:
+        action = step.get('action')
+        compact = _canvas_result_followup(
+            payload, {'action': action} if isinstance(action, str) else {}, max_candidates,
+        )
+        if receipt.get('ok') is False:
+            compact['ok'] = False
+            error = receipt.get('error') or payload.get('error') or receipt.get('speech')
+            if isinstance(error, str) and error:
+                compact['error'] = _truncate_followup_text(error, 500)
+        if compact:
+            if step.get('step') is not None:
+                compact['workflow_step'] = step['step']
+            if iteration is not None:
+                compact['workflow_iteration'] = iteration
+            results.append(compact)
+    return results, len(receipts)
+
+
+def _direct_canvas_followup(data: dict, value: dict | list, max_candidates: int) -> dict:
+    arguments = _successful_tool_trace_arguments(data, 'canvas')
+    if isinstance(value, dict):
+        return _canvas_result_followup(value, arguments[0] if len(arguments) == 1 else {}, max_candidates)
+    paired = len(arguments) == len(value)
+    start = max(0, len(value) - max_candidates)
+    results = []
+    for index, payload in enumerate(value[start:], start=start):
+        if isinstance(payload, dict):
+            compact = _canvas_result_followup(payload, arguments[index] if paired else {}, max_candidates)
+            if compact:
+                results.append(compact)
+    if not results:
+        return {}
+    return {'runs_count': len(value), 'results': results, 'results_truncated': len(results) < len(value)}
+
+
+def _workflow_alias_names(data: dict, components: dict) -> set[str]:
+    recorded_aliases = data.get('_workflow_tool_aliases')
+    if isinstance(recorded_aliases, list):
+        return {name for name in recorded_aliases if isinstance(name, str)}
+    # Older saves could overwrite a direct result with the workflow alias.
+    # Equality on those rows cannot establish an independent direct receipt.
+    return {
+        name for name, payload in components.items()
+        if name in data and data[name] == payload
+    }
+
+
+def _merge_workflow_followup(
+    followup: dict, data: dict, workflow: dict, components: dict, max_candidates: int,
+) -> None:
+    metadata = {
+        field: workflow[field]
+        for field in (
+            'workflow_id', 'workflow_name', 'execution', 'workflow_started',
+            'workflow_completed', 'steps_completed',
+        )
+        if workflow.get(field) not in (None, '', [], {})
+    }
+    request = _extract_generic_tool_request(data, 'workflow')
+    if request:
+        metadata['request'] = request
+
+    if 'canvas' in components:
+        canvas, count = _workflow_canvas_followup(workflow, max_candidates)
+        if canvas and 'canvas' in followup:
+            metadata['canvas_results'] = canvas
+            if count > len(canvas):
+                metadata['canvas_results_truncated'] = True
+        elif canvas:
+            followup['canvas'] = canvas[-1].copy()
+            if count > 1:
+                followup['canvas'].update(runs_count=count, candidates=canvas)
+
+    direct_tools = set(followup)
+    shared = {}
+    for tool, payload in components.items():
+        if tool == 'canvas':
+            continue
+        if (
+            isinstance(payload, list)
+            and tool not in _AMAZON_FOLLOWUP_TOOL_NAMES
+            and tool not in _SOURCE_RESULT_TOOLS
+            and tool not in DEEPWIKI_TOOL_NAMES
+            and tool not in {'rss_feed', 'watch_state'}
+        ):
+            runs = []
+            for item in payload[:max_candidates]:
+                projection = extract_followup_data({tool: item}, max_candidates=max_candidates) or {}
+                compact = projection.get(tool)
+                if isinstance(compact, dict) and compact:
+                    runs.append(compact)
+            projected = {tool: {**runs[-1], 'runs_count': len(payload), 'candidates': runs}} if runs else {}
+        else:
+            projected = extract_followup_data({tool: payload}, max_candidates=max_candidates) or {}
+        for key, value in projected.items():
+            # Use the adapter's output key, since some tools share a canonical key.
+            if key in direct_tools:
+                shared[key] = value
+            else:
+                followup[key] = value
+
+    if shared:
+        metadata['tool_results'] = shared
+    if metadata:
+        followup['workflow'] = metadata
 
 
 def _compact_memory_candidate(item: dict) -> dict:
@@ -3059,6 +3193,11 @@ def extract_followup_data(data: dict, max_candidates: int | None = None) -> dict
     """
     if max_candidates is None:
         max_candidates = FOLLOWUP_DEFAULT_MAX_CANDIDATES
+    workflow_value = workflow_result_payload(data)
+    component_results = workflow_step_tool_results(workflow_value) if workflow_value else {}
+    if workflow_value:
+        aliases = _workflow_alias_names(data, component_results)
+        data = {key: value for key, value in data.items() if key not in aliases}
     data = _restore_apify_trace_results(data)
     followup: dict = {}
     coverage_warning = data.get('_reminder_request_coverage_warning')
@@ -3122,6 +3261,14 @@ def extract_followup_data(data: dict, max_candidates: int | None = None) -> dict
         if key in {'send_webhook', 'create_reminder'}:
             continue
         if key in FOLLOWUP_DATA_SKIP_KEYS:
+            continue
+        if key == 'workflow' and workflow_value:
+            continue
+        if key == 'canvas' and 'canvas' in component_results:
+            if isinstance(value, (dict, list)):
+                compact = _direct_canvas_followup(data, value, max_candidates)
+                if compact:
+                    followup[key] = compact
             continue
         if key == 'watch_state':
             from lib.watch_state_context import project_watch_runs
@@ -3316,64 +3463,6 @@ def extract_followup_data(data: dict, max_candidates: int | None = None) -> dict
             if extracted:
                 followup[key] = extracted
             continue
-        if key == 'workflow':
-            workflow_value = workflow_result_payload({'workflow': value})
-            if workflow_value:
-                workflow_meta = {
-                    field: workflow_value[field]
-                    for field in (
-                        'workflow_id',
-                        'workflow_name',
-                        'execution',
-                        'workflow_started',
-                        'workflow_completed',
-                        'steps_completed',
-                    )
-                    if workflow_value.get(field) not in (None, '', [], {})
-                }
-                if request_context:
-                    workflow_meta['request'] = request_context
-                if workflow_meta:
-                    followup['workflow'] = workflow_meta
-                component_results = workflow_step_tool_results(workflow_value)
-                for component_name, component_value in component_results.items():
-                    if component_name in _AMAZON_FOLLOWUP_TOOL_NAMES:
-                        component_followup = extract_followup_data(
-                            {component_name: component_value},
-                            max_candidates=max_candidates,
-                        )
-                        if component_followup:
-                            followup['serpapi_amazon_search'] = component_followup.get(
-                                component_name,
-                                component_followup.get('serpapi_amazon_search'),
-                            )
-                        continue
-                    if (isinstance(component_value, list)
-                            and component_name not in _SOURCE_RESULT_TOOLS
-                            and component_name not in {'rss_feed', 'watch_state'}
-                            and component_name not in DEEPWIKI_TOOL_NAMES):
-                        runs = []
-                        for run_value in component_value[:max_candidates]:
-                            run_followup = extract_followup_data(
-                                {component_name: run_value},
-                                max_candidates=max_candidates,
-                            ) or {}
-                            compact_run = run_followup.get(component_name)
-                            if isinstance(compact_run, dict) and compact_run:
-                                runs.append(compact_run)
-                        if runs:
-                            combined = dict(runs[-1])
-                            combined['runs_count'] = len(component_value)
-                            combined['candidates'] = runs
-                            followup[component_name] = combined
-                        continue
-                    component_followup = extract_followup_data(
-                        {component_name: component_value},
-                        max_candidates=max_candidates,
-                    )
-                    if component_followup:
-                        followup.update(component_followup)
-                continue
         if key in _AMAZON_FOLLOWUP_TOOL_NAMES:
             extracted = _shopping_followup.extract_amazon_followup(
                 value, max_candidates,
@@ -3938,6 +4027,9 @@ def extract_followup_data(data: dict, max_candidates: int | None = None) -> dict
             })
         if incidents:
             followup['provider_incidents'] = {'calls': incidents}
+
+    if workflow_value:
+        _merge_workflow_followup(followup, data, workflow_value, component_results, max_candidates)
 
     if not followup:
         return None

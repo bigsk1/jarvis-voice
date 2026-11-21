@@ -4686,10 +4686,17 @@ Previous structured data:
                     receipt['job_id']: self.background_tasks.card(
                         self.background_tasks.store.get(receipt['job_id']))
                     for receipt in pending_jobs}
-            # Workflow results store tool output in data.results (array); client expects
-            # tool-name-keyed map when loading from history. Populate flat map for workflows.
+            # Retain history aliases for workflow-only tools. A same-named
+            # direct result already owns its top-level key.
             if is_workflow:
-                save_data.update(workflow_step_tool_results(workflow_data or save_data))
+                aliases = {
+                    name: payload
+                    for name, payload in workflow_step_tool_results(workflow_data or save_data).items()
+                    if name not in save_data
+                }
+                save_data.update(aliases)
+                # Even an empty list distinguishes new saves from ambiguous legacy rows.
+                save_data['_workflow_tool_aliases'] = list(aliases)
             raw_response = result.get('raw_llm_response', '')
             if raw_response:
                 save_data['raw_llm_response'] = raw_response

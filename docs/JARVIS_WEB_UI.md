@@ -211,7 +211,10 @@ resolve the same pair, and evaluator calls disable provider-native search.
 - Duplicate-guard blocks are different: the repeated tool call is stopped before execution, so the UI shows a red status/progress message instead of a failed tool card.
 - Routing status text can include turn-aware messages like `Turn 3: using serpapi_amazon_search...`, which follow the orchestrator's `MAX_TOOL_TURNS` loop.
 - Tool cards rendered after a page reload are rebuilt from the saved conversation message, not from the original live WebSocket event stream.
-- Because of that, historical reload is best at restoring successful tool outcomes. Live-only per-call events such as intermediate failures or duplicate-guard status lines are not guaranteed to reappear unless they were explicitly persisted in the saved message data.
+- Workflow step cards use their step result when the same tool also runs directly in the turn.
+- A retained failed workflow shows its completed and failed steps in live chat and history.
+- The inline Canvas preview uses the last successful workflow Canvas step that returns a page, even when the turn also includes separate Canvas calls.
+- History shows per-call failures and status details when the saved message includes them.
 - `client/js/assistant-message-renderer.js` renders tool-card lists, converted-file
   previews, and the legacy shopping fallback from supplied message data. It loads
   before `chat.js`; ChatUI retains request lifecycle and media selection.
@@ -866,6 +869,14 @@ normal per-tool follow-up adapters. Repeated component tools remain lists of
 runs/candidates. This preserves Canvas page ids, Stash refs, source URLs, and
 bounded summaries so a later turn can update an artifact or call an individual
 tool without rerunning the recipe.
+
+When a tool runs directly and as a workflow step in the same turn, follow-up
+context keeps the direct result under the tool name and the matching workflow
+result under `workflow.tool_results`. Mixed Canvas turns use
+`workflow.canvas_results` for the step receipts. Failed Canvas steps retain
+their error and any page ID returned by the tool. Newly saved turns record
+which entries are workflow aliases so identical results stay attributed to
+their own calls.
 
 Generated-music follow-up data keeps the provider, model, title, duration and
 format metadata, plus the durable Stash/file references. ElevenLabs and Gemini

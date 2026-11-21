@@ -126,6 +126,11 @@ function render(ui, text, tools, payload, live = true, options = {}) {
   ui.addAssistantMessage(text, tools, data, options);
   return message(ui).innerHTML;
 }
+function toolCards(html) {
+  return [...html.matchAll(
+    /<div class="tool-card (success|error|skipped|pending)">\s*<div class="tool-card-header">\s*<span class="tool-card-title">([^<]*)<\/span>[\s\S]*?<pre class="tool-card-body">([\s\S]*?)<\/pre>/g
+  )].map(([, status, title, body]) => ({status, title, body}));
+}
 """
 
 
@@ -540,6 +545,194 @@ assert.equal(ui.pendingToolsByMessage.has('answer'),false);
 const header = message(ui).querySelectorAll('.tool-card-header')[0];
 header.events.click();
 assert.ok(header.parentElement.classList.contains('expanded'));
+""")
+
+
+@pytest.mark.parametrize("live", [True, False], ids=["live", "saved"])
+@pytest.mark.parametrize("repeat_workflow", [False, True], ids=["single-run", "repeated-run"])
+def test_mixed_workflow_and_direct_tool_cards_keep_their_own_results(live, repeat_workflow):
+    run_message_browser(
+        f"const live = {json.dumps(live)}, repeatWorkflow = {json.dumps(repeat_workflow)};\n" + r"""
+const ui = chat();
+const workflowCall = {
+  tool:'workflow', ok:true, workflow_run_started:true,
+  arguments:{action:'run',workflow_id:'canvas_report'}
+};
+const workflowRun = outputs => ({
+  action:'run', workflow_id:'canvas_report',
+  results:[{step:1, tool:'canvas', action:'create', ok:true, outputs}]
+});
+const first = workflowRun([
+  {ok:true, data:{source:'PAYLOAD_WORKFLOW_FIRST'}},
+  {ok:false, error:'PAYLOAD_WORKFLOW_ERROR'},
+  {ok:true, data:{source:'PAYLOAD_WORKFLOW_LAST'}}
+]);
+const repeated = workflowRun([{ok:true, data:{source:'PAYLOAD_WORKFLOW_REPEAT'}}]);
+const payload = {
+  canvas:[{source:'PAYLOAD_DIRECT_FIRST'},{source:'PAYLOAD_DIRECT_LAST'}],
+  workflow:repeatWorkflow ? [first,repeated] : first,
+  _tool_trace:[
+    {...workflowCall,ok:false,workflow_run_started:false,error:'Workflow preflight failed'},
+    {...workflowCall,ok:false,error:'Workflow execution failed'},
+    {tool:'canvas',ok:true,arguments:{action:'read'}},
+    workflowCall,
+    ...(repeatWorkflow ? [workflowCall] : []),
+    {tool:'canvas',ok:false,arguments:{action:'read'},error:'PAYLOAD_DIRECT_ERROR'},
+    {tool:'canvas',ok:true,arguments:{action:'read'}}
+  ]
+};
+if (live) {
+  ui._activatePendingToolsForMessage('answer');
+  Object.assign(ui.pendingTools, {
+    canvas:{toolName:'canvas',status:'success',result:{source:'PAYLOAD_DIRECT_FIRST'}},
+    canvas_step1_0:{toolName:'canvas',status:'success',result:{
+      source:repeatWorkflow ? 'PAYLOAD_WORKFLOW_REPEAT' : 'PAYLOAD_WORKFLOW_FIRST'
+    }},
+    canvas_step1_1:{toolName:'canvas',status:'error',result:{error:'PAYLOAD_WORKFLOW_ERROR'}},
+    canvas_step1_2:{toolName:'canvas',status:'success',result:{source:'PAYLOAD_WORKFLOW_LAST'}},
+    canvas_1:{toolName:'canvas',status:'error',result:{error:'PAYLOAD_DIRECT_ERROR'}},
+    canvas_2:{toolName:'canvas',status:'success',result:{source:'PAYLOAD_DIRECT_LAST'}}
+  });
+}
+const tools = payload._tool_trace.filter(entry => entry.ok).map(entry => entry.tool);
+const html = render(ui,'Done',tools,payload,live,{fromHistory:!live});
+const results = toolCards(html).filter(card => card.title.includes('canvas'))
+  .map(({status,title,body}) => [status,title,body.match(/PAYLOAD_[A-Z_]+/g) || []]);
+assert.deepEqual(results,[
+  ['success','canvas',['PAYLOAD_DIRECT_FIRST']],
+  ['success','Step 1.0 · canvas.create',['PAYLOAD_WORKFLOW_FIRST']],
+  ['error','Step 1.1 · canvas.create',['PAYLOAD_WORKFLOW_ERROR']],
+  ['success','Step 1.2 · canvas.create',['PAYLOAD_WORKFLOW_LAST']],
+  ...(repeatWorkflow ? [['success','Step 1.0 · canvas.create',['PAYLOAD_WORKFLOW_REPEAT']]] : []),
+  ['error','canvas',['PAYLOAD_DIRECT_ERROR']],
+  ['success','canvas',['PAYLOAD_DIRECT_LAST']]
+]);
+""")
+
+
+@pytest.mark.parametrize("live", [True, False], ids=["live", "saved"])
+def test_retained_blocked_workflow_shows_completed_and_failed_steps(live):
+    run_message_browser(f"const live = {json.dumps(live)};\n" + r"""
+const ui = chat();
+const withheld = {
+  action:'run', workflow_id:'canvas_report', workflow_started:true, workflow_completed:false,
+  ok:false, results:[
+    {step:1, tool:'canvas', action:'create', ok:true, data:{page_id:'workflow-page'}},
+    {step:2, tool:'search_web', ok:false, data:{prompt_guard:{status:'withheld'}},
+      error:'Fixture content withheld'}
+  ]
+};
+let immediateStatus;
+if (live) {
+  ui._markToolFinished = () => {};
+  sandbox.document.getElementById = () => null;
+  ui._setupSocketListeners();
+  for (const step of withheld.results) {
+    socket._emit('toolComplete', {
+      message_id:'answer', conversation_id:'thread', workflow_step:step.step,
+      tool:step.tool, success:step.ok, result:step.data
+    });
+  }
+  immediateStatus = ui.pendingTools.search_web_step2.status;
+}
+const html = render(ui,'Workflow stopped',['workflow'],{
+  workflow:withheld,
+  _tool_trace:[{
+    tool:'workflow', ok:false, workflow_run_started:true, result_data:withheld,
+    arguments:{action:'run',workflow_id:'canvas_report_alias'},
+    error_code:'prompt_injection_detected', terminal_failure:true, error:'Workflow stopped'
+  }]
+},live,{fromHistory:!live});
+const cards = toolCards(html);
+assert.deepEqual(cards.map(({title,status}) => [title,status]),[
+  ['workflow','error'],
+  ['Step 1 · canvas.create','success'],
+  ['Step 2 · search_web','error']
+]);
+assert.match(cards[1].body,/workflow-page/);
+assert.match(cards[2].body,/Fixture content withheld/);
+if (live) assert.equal(immediateStatus,'error');
+""")
+
+
+@pytest.mark.parametrize("live", [True, False], ids=["live", "saved"])
+def test_cancelled_workflow_keeps_completed_step_cards(live):
+    run_message_browser(f"const live = {json.dumps(live)};\n" + r"""
+const html = render(chat(),'Workflow stopped',['workflow'],{
+  cancelled:true,
+  workflow:{
+    action:'run', workflow_id:'canvas_report', workflow_started:true, workflow_completed:false,
+    steps_completed:1,
+    results:[{step:1,tool:'canvas',action:'create',ok:true,data:{page_id:'completed-before-stop'}}]
+  },
+  _tool_trace:[{
+    tool:'workflow',ok:true,workflow_run_started:true,
+    arguments:{action:'run',workflow_id:'canvas_report'}
+  }]
+},live,{fromHistory:!live});
+const steps = toolCards(html).filter(card => card.title.startsWith('Step '));
+assert.deepEqual(steps.map(({title,status}) => [title,status]),[['Step 1 · canvas.create','success']]);
+assert.match(steps[0].body,/completed-before-stop/);
+""")
+
+
+@pytest.mark.parametrize("live", [True, False], ids=["live", "saved"])
+@pytest.mark.parametrize("action", ["list", "read"])
+def test_mixed_canvas_preview_keeps_the_last_workflow_page(live, action):
+    run_message_browser(f"const live={json.dumps(live)}, action={json.dumps(action)};\n" + r"""
+const first = {page_id:'workflow-first', title:'Early workflow result', url:'https://canvas.test/workflow-first'};
+const report = {page_id:'workflow-report', title:'Workflow report', url:'https://canvas.test/workflow-report'};
+const read = {page_id:'direct-page', title:'Direct read result', url:'https://canvas.test/direct-page'};
+const direct = action === 'list' ? {pages:[read]} : read;
+const html = render(chat(),'Done',['workflow','canvas'],{
+  workflow:{action:'run',workflow_id:'canvas_report',results:[
+    {step:1, tool:'canvas', action:'create', ok:true, data:first},
+    {step:2, tool:'canvas', action:'create', ok:true, data:report}
+  ]},
+  canvas:direct,
+  _tool_trace:[
+    {tool:'workflow',ok:true,workflow_run_started:true,arguments:{action:'run',workflow_id:'canvas_report'}},
+    {tool:'canvas',ok:true,arguments:{action,...(action==='read' ? {page_id:read.page_id} : {})}}
+  ]
+},live,{fromHistory:!live});
+const previewIds = [...html.matchAll(/data-canvas-preview="([^"]+)"/g)].map(match => match[1]);
+assert.deepEqual(previewIds,['workflow-report']);
+const cards = toolCards(html).filter(card => card.title.includes('canvas'));
+assert.deepEqual(cards.map(({title,status}) => [title,status]),[
+  ['Step 1 · canvas.create','success'], ['Step 2 · canvas.create','success'], ['canvas','success']
+]);
+assert.match(cards[0].body,/workflow-first/);
+assert.match(cards[1].body,/workflow-report/);
+assert.match(cards[2].body,/direct-page/);
+assert.doesNotMatch(cards[2].body,/workflow-report/);
+""")
+
+
+@pytest.mark.parametrize("live", [True, False], ids=["live", "saved"])
+def test_imported_audio_payload_matches_completed_call_around_recovery_and_admissions(live):
+    # The current router caps new audio attempts. Imported messages can contain
+    # more than one envelope, and neither recovery nor admission finished a call.
+    run_message_browser(f"const live = {json.dumps(live)};\n" + r"""
+const recovery = {ok:false,completion:'completed',source:'PAYLOAD_AUDIO_RECOVERY'};
+const html = render(chat(),'Audio results',['generate_audio'],{
+  generate_audio:[
+    recovery,
+    {ok:true,result_kind:'background_admission',status:'accepted',job_id:'bg-tagged',source:'PAYLOAD_TAGGED_ADMISSION'},
+    {ok:true,status:'accepted',job_id:'bg-legacy',source:'PAYLOAD_LEGACY_ADMISSION'},
+    {saved:{filename:'fixture-complete.mp3'},source:'PAYLOAD_AUDIO_COMPLETE'}
+  ],
+  _tool_trace:[
+    {tool:'generate_audio',ok:false,result_data:recovery,error:'Audio delivery failed'},
+    {tool:'generate_audio',ok:null,result_kind:'background_admission'},
+    {tool:'generate_audio',ok:null,result_kind:'background_admission'},
+    {tool:'generate_audio',ok:true,result_kind:'tool_result'}
+  ]
+},live,{fromHistory:!live});
+const cards = toolCards(html).filter(card => card.title === 'generate_audio');
+assert.deepEqual(cards.map(({status,body}) => [status,body.match(/PAYLOAD_[A-Z_]+/g) || []]),[
+  ['error',['PAYLOAD_AUDIO_RECOVERY']],
+  ['success',['PAYLOAD_AUDIO_COMPLETE']]
+]);
 """)
 
 

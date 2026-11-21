@@ -3,6 +3,7 @@
 import sys
 from pathlib import Path
 
+import pytest
 from server_package_utils import load_server_package
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -12,6 +13,7 @@ load_server_package(
     PROJECT_ROOT / "jarvis-web" / "server",
 )
 
+from jarvis_web_tool_events_test_server.services import conversation_store  # noqa: E402
 from jarvis_web_tool_events_test_server.sockets.chat import ChatHandler  # noqa: E402
 
 
@@ -144,3 +146,41 @@ def test_ordinary_tool_completion_events_only_emit_without_live_progress():
         duration_ms=100, message_id="message-1", delivery_room="conversation-1",
     )
     assert sink.events == []
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["explicit", "autonomous"])
+def test_saved_workflow_aliases_preserve_direct_results_and_source_provenance(
+    tmp_path, monkeypatch, nested,
+):
+    store = conversation_store.ConversationStore(tmp_path / "conversations")
+    conversation_id = store.create_conversation("Workflow cards")["id"]
+    monkeypatch.setattr(conversation_store, "get_conversation_store", lambda: store)
+    handler = ChatHandler.__new__(ChatHandler)
+    monkeypatch.setattr(handler, "_prepare_web_response_text", lambda *_: ("Done", ""))
+    monkeypatch.setattr(handler, "_compute_effective_evidence", lambda *_: None)
+
+    direct = [{"page_id": "direct-first"}, {"page_id": "direct-last"}]
+    created = {"page_id": "workflow-page"}
+    source = {"stash_ref": "stash://space_test/f_input"}
+    extracted = {"text": "PDF evidence"}
+    workflow = {"action": "run", "workflow_id": "fixture", "results": [
+        {"step": 1, "tool": "canvas", "ok": True, "data": created},
+        {"step": 2, "tool": "get_time", "ok": True, "data": {"time": "12:00"}},
+        {"step": 3, "tool": "pdf_read", "ok": True, "data": extracted,
+         "_workflow_source_arguments": source},
+    ]}
+    data = {"canvas": direct, "get_time": {}, "workflow": workflow} if nested else workflow
+
+    handler._save_message_response(
+        {"ok": True}, data=data, pending_jobs=[], is_workflow=True, workflow_data=workflow,
+        conversation_id=conversation_id, message_id="response", mode="cloud",
+        tools_used=["canvas", "get_time", "pdf_read"], vision_result=None, stash_info=None,
+        run_status="completed", was_cancelled=False, effective_provider=None, effective_model=None,
+        human_reaction_eligible=False, response_usage=None, original_user_message="Review evidence",
+    )
+
+    restored = store.get_conversation(conversation_id)["messages"][-1]["data"]
+    assert restored["canvas"] == (direct if nested else created)
+    assert restored["get_time"] == ({} if nested else {"time": "12:00"})
+    assert (restored["workflow"] if nested else restored)["results"] == workflow["results"]
+    assert restored["pdf_read"] == {**extracted, "_workflow_source_arguments": source}

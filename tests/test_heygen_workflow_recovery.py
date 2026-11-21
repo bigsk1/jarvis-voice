@@ -204,8 +204,8 @@ assert.ok(!html.includes('PRIVATE_SENTINEL'));
 assert.ok(!html.includes('<script>'));
 assert.ok(!Object.keys(failure.data).includes('api_key'));
 ui.pendingTools={generate_video_step5:{toolName:'generate_video',status:'pending',result:null}};
-ui._reconcilePendingToolsWithFinalList(['generate_video'],entries);
-const live=ui._getPendingToolCardEntries(pipeline,Object.entries(ui.pendingTools),entries)
+const finalCardsById=ui._reconcilePendingToolsWithFinalList(['generate_video'],entries);
+const live=ui._getPendingToolCardEntries(pipeline,Object.entries(ui.pendingTools),finalCardsById)
   .find(entry=>entry.displayName==='generate_video');
 assert.equal(live.status,'error');
 assert.equal(live.result.data.receipt_stash_ref,failure.data.receipt_stash_ref);
