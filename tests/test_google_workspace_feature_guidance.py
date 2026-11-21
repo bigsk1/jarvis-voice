@@ -1,4 +1,4 @@
-"""Workspace feature discovery and v2.4.1 argument contracts without Google calls."""
+"""Workspace feature discovery and upstream argument contracts without Google calls."""
 
 import json
 import sys
@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "orchestrator"))
 
 import test_mcp_discovery_graceful as discovery_helpers
+from google_workspace import normalize_workspace_result, project_workspace_data
 from mcp_client import MCPRemoteClient
 from router_v2 import expand_prerequisite_tool_names
 
@@ -61,6 +62,7 @@ FEATURE_PARAMETERS = {
         "reply_all": {"type": "boolean", "default": False},
         "from_email": _nullable("string"),
         "direction": {"type": "string", "enum": ["auto", "ltr", "rtl"], "default": "auto"},
+        "priority": {"type": "string", "enum": ["high", "normal", "low"], "default": "normal"},
         "quote_original": {"type": "boolean", "default": False},
     },
     "draft_gmail_message": {
@@ -70,6 +72,12 @@ FEATURE_PARAMETERS = {
         "thread_id": _nullable("string"),
         "reply_all": {"type": "boolean", "default": False},
         "direction": {"type": "string", "enum": ["auto", "ltr", "rtl"], "default": "auto"},
+        "priority": {"type": "string", "enum": ["high", "normal", "low"], "default": "normal"},
+    },
+    "read_sheet_values": {
+        "spreadsheet_id": {"type": "string"},
+        "range_name": {"type": "string", "default": "A1:Z1000"},
+        "include_validation": {"type": "boolean", "default": False},
     },
     "modify_sheet_values": {
         "spreadsheet_id": {"type": "string"},
@@ -136,11 +144,25 @@ FEATURE_PARAMETERS = {
     },
     "manage_event": {
         "action": {"type": "string"},
+        "calendar_id": {"type": "string", "default": "primary"},
         "event_id": _nullable("string"),
         "this_and_following": {"type": "boolean", "default": False},
         **{name: _nullable("string") for name in (
             "color_id", "timezone", "start_timezone", "end_timezone", "start_time", "end_time",
+            "destination_calendar_id", "send_updates",
         )},
+    },
+    "get_presentation": {
+        "presentation_id": {"type": "string"},
+        "action": {"type": "string", "default": "deck"},
+        "page_id": _nullable("string"),
+        "targets": {
+            "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}],
+            "default": None,
+        },
+        "raw": {"type": "boolean", "default": False},
+        "offset": {"type": "integer", "default": 0},
+        "after": _nullable("string"),
     },
     "render_page_to_image": {
         "presentation_id": {"type": "string"},
@@ -202,14 +224,22 @@ FEATURE_PARAMETERS = {
     },
     "batch_update_doc": {
         "document_id": {"type": "string"},
-        "operations": {"type": "array", "items": {
+        "operations": {"type": "array", "items": {"anyOf": [{
             "type": "object", "properties": {
                 "type": {"type": "string", "const": "insert_person"},
                 "email": {"type": "string", "minLength": 1},
                 "index": _nullable("integer"), "tab_id": _nullable("string"),
                 "end_of_segment": {"type": "boolean", "default": False},
             }, "required": ["type", "email"],
-        }},
+        }, {
+            "type": "object", "properties": {
+                "type": {"type": "string", "const": "insert_date"},
+                "date": {"type": "string"},
+                "index": _nullable("integer"), "tab_id": _nullable("string"),
+                "end_of_segment": {"type": "boolean", "default": False},
+                "timezone": _nullable("string"),
+            }, "required": ["type", "date"],
+        }]}},
     },
     **{
         f"manage_{app}_comment": {
@@ -248,6 +278,8 @@ def _tools() -> list[dict]:
                 "manage_calendar": ["action"],
                 "get_doc_content": ["document_id"],
                 "get_doc_as_markdown": ["document_id"],
+                "get_presentation": ["presentation_id"],
+                "read_sheet_values": ["spreadsheet_id"],
                 "create_sheet": ["spreadsheet_id"],
                 "create_drive_file": ["file_name"],
                 "modify_sheet_values": ["spreadsheet_id", "range_name"],
@@ -370,11 +402,11 @@ def test_feature_metadata_preserves_provider_schemas_and_account_binding(tool_na
     }),
     ("send_gmail_message", {
         "to": "recipient@example.test", "subject": "Test", "body": "Hello",
-        "direction": "rtl", "include_signature": False,
+        "direction": "rtl", "include_signature": False, "priority": "high",
     }),
     ("draft_gmail_message", {
         "to": "recipient@example.test", "subject": "Test", "body": "Hello",
-        "direction": "ltr",
+        "direction": "ltr", "priority": "low",
     }),
     ("send_gmail_message", {
         "thread_id": "thread-123", "body": "Reply with inherited subject", "reply_all": True,
@@ -440,6 +472,22 @@ def test_feature_metadata_preserves_provider_schemas_and_account_binding(tool_na
     }),
     ("render_page_to_image", {
         "presentation_id": "slides-123", "page_object_id": "page-123", "size": "LARGE",
+    }),
+    ("manage_event", {
+        "action": "move", "calendar_id": "source@example.test", "event_id": "event123",
+        "destination_calendar_id": "destination@example.test", "send_updates": "none",
+    }),
+    ("get_presentation", {
+        "presentation_id": "slides-123", "action": "markup", "page_id": "page-123",
+        "targets": ["shape-123", "notes"], "raw": True,
+    }),
+    ("read_sheet_values", {
+        "spreadsheet_id": "sheet-123", "range_name": "Budget!C2:C5", "include_validation": True,
+    }),
+    ("batch_update_doc", {
+        "document_id": "doc-123", "operations": [{
+            "type": "insert_date", "date": "2027-01-15", "tab_id": "t.1", "end_of_segment": True,
+        }],
     }),
     ("debug_table_structure", {"document_id": "doc-123", "tab_id": "t.1"}),
     ("import_to_google_doc", {
@@ -528,18 +576,46 @@ def test_image_guidance_uses_stash_analysis_instead_of_claiming_automatic_vision
     assert "do not share" in metadata["render_page_to_image"]["description_prefix"]
 
 
-def test_current_catalog_keeps_calendar_and_slide_renames_without_growing_the_tool_set():
+def test_current_catalog_keeps_calendar_and_slide_replacements():
     fixture = json.loads((ROOT / "tests/fixtures/google_workspace_tool_names.json").read_text())
-    assert fixture['image'].endswith(':2.4.1')
-    assert fixture['upstream_commit'] == 'd94a6a7e693ce97c633f744b55249616b3806e9c'
-    assert len(fixture['tools']) == len(set(fixture['tools'])) == 111
+    assert fixture['image'].endswith(':2.6.0')
+    assert fixture['upstream_commit'] == '21ad3daa6562ee09c6f39ab6a8b0e9150c449c69'
+    assert len(fixture['tools']) == len(set(fixture['tools'])) == 110
     assert 'render_page_to_image' in fixture['tools']
-    assert 'get_page_thumbnail' not in fixture['tools']
+    assert 'get_presentation' in fixture['tools']
+    assert {'get_page_thumbnail', 'get_page'}.isdisjoint(fixture['tools'])
     assert 'manage_calendar' in fixture['tools']
     assert 'create_calendar' not in fixture['tools']
     registry = _registry()
     assert registry.get_tool(PREFIX + 'create_calendar') is None
     assert registry.get_tool(PREFIX + 'manage_calendar').requires_confirmation() is False
+
+
+@pytest.mark.parametrize(("tool_name", "arguments", "text"), [
+    ("manage_event", {
+        "action": "move", "calendar_id": "source@example.test", "event_id": "event123",
+        "destination_calendar_id": "destination@example.test", "send_updates": "none",
+    }, "Moved event 'Fixture' (ID: moved456) from calendar 'source@example.test' to "
+       "'destination@example.test'. Link: https://calendar.google.com/calendar/event?eid=fixture"),
+    ("get_presentation", {
+        "presentation_id": "slides-123", "action": "markup", "page_id": "page-123",
+        "targets": ["shape-123", "notes"], "raw": True,
+    }, '{"objectId":"page-123"}'),
+    ("read_sheet_values", {
+        "spreadsheet_id": "sheet-123", "range_name": "Budget!C2:C5", "include_validation": True,
+    }, "Data validation for 'Budget!C2:C5'"),
+    ("draft_gmail_message", {"priority": "high"}, "Draft ID: r123"),
+])
+def test_new_feature_selectors_survive_bounded_followup_projection(tool_name, arguments, text):
+    result = normalize_workspace_result(tool_name, {
+        "content": [{"type": "text", "text": text}],
+    }, arguments)
+    projected = project_workspace_data(result)
+    assert projected["request"] == arguments
+    assert projected["response_excerpt"] == text
+    assert projected["context_truncated"] is False
+    if tool_name == "manage_event":
+        assert projected["references"] == [{"label": "ID", "id": "moved456"}]
 
 
 def test_v221_guidance_uses_optin_links_and_retains_headerless_message_identity():

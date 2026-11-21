@@ -2,7 +2,7 @@
 
 Jarvis can use a dedicated **consumer Gmail account** through
 [Google Workspace MCP](https://github.com/taylorwilsdon/google_workspace_mcp).
-The pinned v2.4.1 container exposes 111 tools in its complete tier for Gmail,
+The pinned v2.6.0 container exposes 110 tools in its complete tier for Gmail,
 Drive, Calendar, Docs, Sheets, Slides, Forms, Tasks, Contacts and Apps Script.
 This standalone Compose project is optional. A fresh clone has the MCP ENV
 gate off and never connects to or starts this service.
@@ -542,7 +542,44 @@ stored vector below the dense threshold does not gain this exception. `BLOCKED_T
 excluded. Changing enablement, credentials or profiles still needs the normal
 registry reload; temporary downtime no longer requires restarting Jarvis.
 
-## Upgrading to 2.4.1
+## Upgrading to 2.6.0
+
+Rebuild with `bin/jarvis-google start`, then run
+`bin/jarvis-google check --live`. Sync Tool RAG and reload the registry for each
+enabled Jarvis mode. The Dockerfile pins the upstream multi-platform digest.
+The service reuses its Google grants, private token and data directory.
+
+- **Slides:** Use `get_presentation(action="deck")` for slide IDs,
+  `action="page"` with `page_id` for text and element IDs, `action="markup"`
+  for detailed structure, or `action="layouts"` for layouts. Use `offset` to
+  continue a deck listing. Replace `get_page` and the old
+  `include_speaker_notes`, `include_geometry` and `include_styles` flags.
+  `render_page_to_image` still takes `page_object_id`.
+- **Sheets:** Use `read_sheet_values(include_validation=true)` to inspect
+  dropdown options, checkboxes and other validation rules.
+- **Calendar:** Use `manage_event(action="move", event_id=..., calendar_id=...,
+  destination_calendar_id=...)`. Notifications default to `none`. Verify the
+  event in the destination calendar after the move.
+- **Gmail:** Use `priority="high"` or `"low"` on a send, draft or forward when
+  requested. Thread reads mark drafts and trashed messages. Use the returned
+  Gmail URL, which now selects the account with `authuser`.
+- **Docs and Drive:** `batch_update_doc` supports `insert_date` smart chips and
+  reports actual find-and-replace counts. Drive copies default to the account's
+  My Drive root. Pass the intended destination folder when placement matters.
+
+All-day Calendar dates must be real `YYYY-MM-DD` dates. Contacts, Chat and Slides
+IDs used in API paths are validated more strictly. The upstream Python minimum
+is now 3.11, and the pinned image already uses 3.13. Keep the wrapper's Bearer
+auth and stateful HTTP transport for this single instance. The optional
+`WORKSPACE_MCP_STATELESS_HTTP` flag serves deployments behind a load balancer.
+The upstream OAuth query-string redaction complements the wrapper's existing
+access-log suppression. Chat remains excluded for the dedicated consumer account.
+See the [2.4.2](https://github.com/taylorwilsdon/google_workspace_mcp/releases/tag/v2.4.2),
+[2.5.0](https://github.com/taylorwilsdon/google_workspace_mcp/releases/tag/v2.5.0)
+and [2.6.0](https://github.com/taylorwilsdon/google_workspace_mcp/releases/tag/v2.6.0)
+release notes.
+
+### Earlier 2.4.1 migration notes
 
 The [v2.4.1 release](https://github.com/taylorwilsdon/google_workspace_mcp/releases/tag/v2.4.1)
 keeps this configuration's 111 tool names, OAuth scopes and transport. The
@@ -726,7 +763,7 @@ OpenTelemetry 1.45.1 and upgraded the base's pypdf 6.21.3 to
 [6.21.4](https://github.com/py-pdf/pypdf/releases/tag/6.21.4) for xref EOF loops,
 page-tree expansion and dictionary-cloning cycles. The new page-dictionary
 budget can reject unusually expansive PDFs; failed extraction retains the
-existing download guidance. The current 2.4.1 base includes these fixes directly,
+existing download guidance. The later 2.4.1 base included these fixes directly,
 so the overlay has been removed. Do not run upstream `uv sync` inside the built
 container.
 
@@ -824,10 +861,10 @@ Existing OAuth grants and the private service token can be reused. Rebuilding
 keeps the existing `data/` bind mount. Its reviewed source was
 `b5cf07e6078ae10a596710d77569e9430e01ebd4`; the current Dockerfile pin is listed
 in the 2.4.1 section above.
-Upstream updates `certifi` to 2026.10.19 but still includes packages with newer
+Upstream updated `certifi` to 2026.10.19 but still included packages with newer
 published advisories. At that upgrade, a container-only overlay pinned artifact
 hashes for `pypdf` 6.21.2, FastMCP 4.1.2 and OpenTelemetry 1.45.1 plus matching
-packages, without changing Jarvis's Python environments. The current 2.4.1 base
+packages, without changing Jarvis's Python environments. The later 2.4.1 base
 includes the later patched versions directly; the obsolete overlay is removed.
 Do not re-run upstream `uv sync` inside the built container.
 

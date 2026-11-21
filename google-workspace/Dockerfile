@@ -1,6 +1,5 @@
-# Upstream v2.4.1, reviewed source: d94a6a7e693ce97c633f744b55249616b3806e9c.
-FROM ghcr.io/taylorwilsdon/google_workspace_mcp:2.4.1@sha256:bc9864d11d9f510abdeea4d22bb177328fb6c720b3f794f5675b7f83c956d9fa
-# The pinned base includes the former security overlay's exact patched versions.
+# Upstream v2.6.0, reviewed source: 21ad3daa6562ee09c6f39ab6a8b0e9150c449c69.
+FROM ghcr.io/taylorwilsdon/google_workspace_mcp:2.6.0@sha256:0f91da6e5c8a526f4ef89589afdde48255c9f7c162c5ec1547281f55ecf4ef49
 RUN uv --no-config pip check --python /app/.venv/bin/python
 COPY --chown=app:app google-workspace/entrypoint.py /app/jarvis_entrypoint.py
 COPY --chown=app:app lib/http_observation.py /app/jarvis_http_observation.py

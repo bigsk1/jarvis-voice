@@ -15,10 +15,10 @@ leave a fresh clone usable. Preserve the pinned container digest, explicit
 environment allowlist, private storage, localhost binding and Bearer wrapper.
 Keep complete-tier/full-access tools unless the user requests different access.
 Consumer accounts cannot use Workspace Chat or domain-wide delegation.
-The digest-pinned v2.4.1 base retains all 14 previously overlaid package versions
-and their locked artifacts, so the redundant dependency override stays removed.
-Keep the runtime entrypoint: upstream legacy HTTP still has no machine auth,
-and the staging, OAuth-log and Apps Script execution protections are still needed.
+The digest-pinned v2.6.0 base uses the existing Jarvis runtime entrypoint for
+Bearer auth, file staging, OAuth access-log suppression and Apps Script execution
+protections. Keep stateful HTTP on this single instance. The upstream optional
+`WORKSPACE_MCP_STATELESS_HTTP` flag serves load-balanced deployments.
 Recheck actual image packages on later upgrades rather than assuming a tag is
 advisory-free or restoring obsolete overlay pins.
 
