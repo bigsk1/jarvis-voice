@@ -253,7 +253,7 @@ Object form:
 }
 ```
 
-Query extraction supports `main_subject`, `url`, `stash_ref`,
+Query extraction supports `main_subject`, `url`, `http_url`, `stash_ref`,
 `attachment_filename`, `short_title`, `first_words` (with optional `max_words`,
 default `4`), and `location_date_context`. `stash_ref` accepts a direct
 `stash://...` value or the structured stash reference included with a Web
@@ -264,9 +264,10 @@ Supported **`extract`** values:
 | `extract` | Meaning |
 |-----------|---------|
 | `main_subject` | Text after the command (the routed “topic”). |
-| `url` | First URL-like substring in the topic (protocol added if missing). |
+| `url` | First explicit HTTP(S) URL or bare domain in the topic, excluding attachment metadata and Stash references. |
+| `http_url` | First explicit HTTP(S) URL outside attachment metadata. Use for downloads when filenames and bare domains would be ambiguous. |
 | `stash_ref` | First `stash://space_id/file_id` reference in the topic or structured Web attachment context. |
-| `attachment_filename` | `Filename:` value from a structured Web attachment context block. |
+| `attachment_filename` | `Filename:` value from a Web attachment context block or `attachment_filename=...` in a workflow call. |
 | `short_title` | Short title derived from topic (may use LLM where configured). |
 | `first_words` | First `max_words` words from topic, joined with `_` (see `max_words`, default 4). |
 | `location_date_context` | Reusable nested planning context containing an explicit location, normalized optional target date, and their sources. Default-location fallback and forecast-window fields are opt-in. |
@@ -523,7 +524,7 @@ the same orchestration turn; it is not a durable background run.
 | `notification_test.json` | `/notification_test` | Explicit manual UTC-time notification test using configured channels; no model calls or alerts |
 | `upcoming_movie_radar.json` | `/upcoming_movie_radar <genre criteria>` | TMDB-first release radar with required genres, per-genre rolling Canvas, optional enrichment/email, and permanent shared watch-state sent IDs imported from legacy Stash history |
 | `upcoming_tv_radar.json` | `/upcoming_tv_radar <genre criteria>` | TMDB-first series-premiere radar with required genres, per-genre rolling Canvas, optional enrichment/email, and permanent shared watch-state sent IDs imported from legacy Stash history |
-| `pdf_ingest.json` | `/pdf_ingest <attached PDF, stash ref, or URL>` | Extract searchable PDF text, use OCR for scanned documents when needed, create a semantic Intel file, ingest it synchronously, and publish a source-attributed Canvas briefing |
+| `pdf_ingest.json` | `/pdf_ingest <attached PDF, stash ref, or HTTP(S) URL>` | Extract searchable PDF text, use OCR for scanned documents when needed, create a semantic Intel file, ingest it synchronously, and publish a source-attributed Canvas briefing |
 | `quick_note.json` | `/note <text>` | Quick note to memory and canvas |
 | `rss_digest.json` | `/rss_digest [profile]` | Fresh configured RSS/Atom candidates, bounded editorial shortlist, optional selected-article reads, and a concise stable Canvas page with published-link deduplication |
 | `serpapi_amazon_search.json` | `/serpapi_amazon <query>` | Search Amazon, save a normalized Stash export, and create a Canvas comparison report |

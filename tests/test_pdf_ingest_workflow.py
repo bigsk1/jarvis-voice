@@ -2,6 +2,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from orchestrator.pipeline_executor import PipelineExecutor
 
 
@@ -240,20 +242,56 @@ MIME type: application/pdf
     assert manage_params["on_conflict"] == "version"
 
 
-def test_remote_pdf_is_stashed_then_read_from_normalized_reference():
-    result, calls = run_workflow(
-        "/pdf_ingest https://example.com/reference/manual.pdf"
-    )
+@pytest.mark.parametrize("filename_field, filename", [
+    ("attachment_filename=Quarterly_Notes_Results-1.pdf", "Quarterly_Notes_Results-1.pdf"),
+    ('attachment_filename="Quarterly Notes - Results-1.pdf"', "Quarterly Notes - Results-1.pdf"),
+    ("attachment_filename=Quarterly Notes - Results-1.pdf", "Quarterly Notes - Results-1.pdf"),
+    ("a.pdf", "source.pdf"),
+])
+def test_pdf_ingest_keeps_stash_source_with_model_filename_metadata(filename_field, filename):
+    stash_ref = "stash://space_web_pdf_test/f_original.pdf"
+    result, calls = run_workflow(f"/pdf_ingest stash_ref={stash_ref} {filename_field}")
+
+    assert result["ok"] is True
+    assert calls[0][0] == "pdf_read"
+    assert calls[0][1]["stash_ref"] == stash_ref
+    assert all(tool != "stash" for tool, _ in calls)
+    assert result["data"]["variables"]["url"] == ""
+    assert result["data"]["variables"]["attachment_filename"] == filename
+
+
+@pytest.mark.parametrize("source", [
+    "https://example.com/reference/manual.pdf",
+    "http://example.com/reference/manual.pdf",
+    "attachment_filename=Quarterly Notes.pdf url=https://example.com/reference/manual.pdf",
+])
+def test_remote_pdf_is_stashed_then_read_from_normalized_reference(source):
+    result, calls = run_workflow(f"/pdf_ingest {source}")
 
     assert result["ok"] is True
     assert calls[0][0] == "stash"
     assert calls[0][1]["kind"] == "url"
-    assert calls[0][1]["url"] == "https://example.com/reference/manual.pdf"
+    expected_url = source.removeprefix("attachment_filename=Quarterly Notes.pdf url=")
+    assert calls[0][1]["url"] == expected_url
     assert calls[1][0] == "pdf_read"
     assert calls[1][1]["stash_ref"] == "stash://space_remote_test/f_pdf"
     assert result["data"]["variables"]["pdf_stash_ref"] == (
         "stash://space_remote_test/f_pdf"
     )
+
+
+@pytest.mark.parametrize("source", [
+    "a.pdf",
+    "report.downloads.example",
+    'attachment_filename="https://example.com/reference/manual.pdf"',
+])
+def test_pdf_ingest_never_downloads_a_filename(source):
+    workflow = load_workflow()
+    pipeline = PipelineExecutor.__new__(PipelineExecutor)
+    variables = pipeline._extract_workflow_variables(f"/pdf_ingest {source}", workflow, source)
+
+    assert variables["url"] == ""
+    assert pipeline._should_execute_step(workflow["steps"][0], variables)[0] is False
 
 
 def test_scanned_pdf_uses_ocr_artifact_for_summary_and_provenance():

@@ -56,6 +56,13 @@ except ImportError:
 ARTICLE_PROMPT_MAX_CHARS = 3000
 _INCIDENT_ID = re.compile(r"pg-[0-9a-f]{32}\Z")
 _MAX_LISTED_INCIDENTS = 5
+_STASH_REF = re.compile(r"stash://[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
+_ATTACHMENT_FILENAME_FIELD = re.compile(
+    r"(?<!\S)attachment_filename[ \t]*=[ \t]*"
+    r"""(?:"([^"\r\n]*)"|'([^'\r\n]*)'|"""
+    r"([^\r\n]*?)(?=[ \t]+(?:[A-Za-z_]\w*[ \t]*=|https?://)|\r?$))",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 def _prompt_guard_skips_item(step: dict) -> bool:
@@ -2227,6 +2234,7 @@ class PipelineExecutor:
         
         Handles variable definitions like:
         - {"from": "query", "extract": "url"}
+        - {"from": "query", "extract": "http_url"}  # Require an explicit scheme
         - {"from": "query", "extract": "stash_ref"}
         - {"from": "query", "extract": "attachment_filename"}
         - {"from": "query", "extract": "main_subject"}
@@ -2273,9 +2281,10 @@ class PipelineExecutor:
                 # selection intentionally does not mutate process-wide env.
                 extracted_value = get_config_value(env_key)
             elif source == "query":
-                if extract_type == "url":
-                    # Extract URL from query
-                    extracted_value = self._extract_url_from_text(topic)
+                if extract_type in {"url", "http_url"}:
+                    extracted_value = self._extract_url_from_text(
+                        topic, require_scheme=extract_type == "http_url",
+                    )
                 elif extract_type == "stash_ref":
                     extracted_value = self._extract_stash_ref_from_text(topic)
                 elif extract_type == "attachment_filename":
@@ -2370,25 +2379,27 @@ class PipelineExecutor:
         except Exception:
             return None
     
-    def _extract_url_from_text(self, text: str) -> str | None:
-        """Extract a URL from text, adding https:// if needed."""
-        # Try to find a URL with protocol
-        url_pattern = r'https?://[^\s<>"{}|\\^`\[\]]+'
-        match = re.search(url_pattern, text)
-        if match:
-            return match.group(0)
-
-        # Structured Web attachment metadata contains filename extensions such
-        # as "manual.pdf". Do not reinterpret those values as bare domains.
-        domain_text = re.sub(
-            r"(?im)^(?:Filename|MIME type|Size|Stash reference):[^\r\n]*$",
+    def _extract_url_from_text(self, text: str, *, require_scheme: bool = False) -> str | None:
+        """Extract an HTTP(S) URL, optionally accepting a bare domain."""
+        # Web attachments use labelled lines; autonomous calls can pass filename metadata inline.
+        source_text = re.sub(
+            r"(?im)^(?:Filename|MIME type|Size|Stash reference):[^\r\n]*\r?$",
             "",
             text or "",
         )
+        source_text = _ATTACHMENT_FILENAME_FIELD.sub("", source_text)
+
+        # Try to find a URL with protocol
+        url_pattern = r'https?://[^\s<>"{}|\\^`\[\]]+'
+        match = re.search(url_pattern, source_text, re.IGNORECASE)
+        if match:
+            return match.group(0)
+        if require_scheme:
+            return None
 
         # Try to find a domain-like pattern (e.g., "bigsk1.com" or "www.example.com")
         domain_pattern = r'(?:www\.)?([a-zA-Z0-9][-a-zA-Z0-9]*\.)+[a-zA-Z]{2,}(?:/[^\s]*)?'
-        match = re.search(domain_pattern, domain_text)
+        match = re.search(domain_pattern, _STASH_REF.sub(" ", source_text))
         if match:
             domain = match.group(0)
             # Add https:// if not present
@@ -2400,16 +2411,18 @@ class PipelineExecutor:
 
     def _extract_stash_ref_from_text(self, text: str) -> str | None:
         """Extract the first stash artifact reference from workflow input."""
-        match = re.search(
-            r"stash://[A-Za-z0-9._-]+/[A-Za-z0-9._-]+",
-            text or "",
-        )
+        match = _STASH_REF.search(text or "")
         return match.group(0) if match else None
 
     def _extract_attachment_filename_from_text(self, text: str) -> str | None:
-        """Extract the filename from a structured Web attachment context block."""
-        match = re.search(r"(?im)^Filename:\s*(\S[^\r\n]*)$", text or "")
-        return match.group(1).strip() if match else None
+        """Extract the filename from Web attachment metadata or a workflow call."""
+        match = re.search(r"(?im)^Filename:[ \t]*(\S[^\r\n]*)\r?$", text or "")
+        if match:
+            return match.group(1).strip()
+        match = _ATTACHMENT_FILENAME_FIELD.search(text or "")
+        if not match:
+            return None
+        return next(value.strip() for value in match.groups() if value is not None) or None
     
     def _validate_result(self, result: dict, step: dict, variables: dict) -> bool:
         """Validate step result using configured validation."""
