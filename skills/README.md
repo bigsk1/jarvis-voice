@@ -732,6 +732,8 @@ bounded default extractor handles safe scalar handles and compact result lists.
 Add a dedicated adapter or `FOLLOWUP_FIELDS` entry in
 `jarvis-web/server/services/followup_extractor.py` when a tool returns nested
 artifacts, content bodies, or another shape that needs special compaction.
+A tool whose projector builds its whole saved entry registers in the
+`ENTRY_PROJECTORS` table of its `services/followup/` family module instead.
 Follow-up payloads must round-trip as strict JSON. Shortened text needs an
 explicit `truncated for follow-up context` marker; shortened dictionaries and
 lists need `_followup_truncated` metadata rather than sliced serialized JSON.

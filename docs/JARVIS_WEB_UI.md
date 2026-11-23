@@ -339,6 +339,7 @@ jarvis-web/
 │       ├── followup_extractor.py   # Stable follow-up entry point, metadata, and output bounds
 │       └── followup/               # Tool-family field extraction
 │           ├── __init__.py
+│           ├── registration.py     # Contract for tools that own their whole entry
 │           ├── shopping.py
 │           ├── search.py
 │           ├── media.py
@@ -910,9 +911,17 @@ projections. `media.py` handles Trakt and TMDB; `shopping.py` also joins Amazon
 discovery and product-detail runs. The facade retains shared metadata, workflow
 handling, and output bounds.
 
+A tool whose projector builds its whole saved entry (Airbnb, Walmart, Trader
+Joe's, Amazon, bookmark search) is listed in its family module's
+`ENTRY_PROJECTORS` table. The entry declares the history shortlist size, whether
+the request arguments are attached, and any saved-key alias, as defined in
+`followup/registration.py`; the facade needs no branch for it. Tools that only
+add fields to the common extraction keep their `extend_*` call in the facade.
+
 When adding or changing a tool, add its representative payload to
-`tests/test_followup_tool_coverage.py`, then add a `FOLLOWUP_FIELDS` entry or
-dedicated adapter if the default projection is not sufficient.
+`tests/test_followup_tool_coverage.py`, then add a `FOLLOWUP_FIELDS` entry, an
+`ENTRY_PROJECTORS` registration, or a dedicated adapter if the default
+projection is not sufficient.
 `jarvis-web/server/sockets/chat.py` keeps small compatibility delegates for
 older tests and call sites. See the "New Tool Checklist" in
 `docs/TOOL_CALLING_SYSTEM.md`.

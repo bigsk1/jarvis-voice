@@ -286,6 +286,19 @@ When adding a new tool, don't forget these steps beyond the script + schema:
    'my_new_tool': ['some_id', 'stash_ref', 'relevant_field'],
    ```
 
+   A tool whose own projector builds the complete saved entry registers in its
+   family module instead, with no branch in the extractor:
+
+   ```python
+   # In services/followup/<family>.py:
+   ENTRY_PROJECTORS = {
+       'my_new_tool': EntryProjector(
+           lambda value, max_candidates, helpers: project_my_tool(value, max_candidates),
+           history_candidates=10,  # Omit to use the shared default shortlist.
+       ),
+   }
+   ```
+
    Every saved projection must round-trip as strict JSON. Preserve meaningful
    `false` and `0` values; shortened text must say `truncated for follow-up
    context`, while shortened objects and lists use `_followup_truncated` metadata

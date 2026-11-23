@@ -31,6 +31,13 @@ except ModuleNotFoundError as exc:
         compact_variant_options,
     )
 
+from .registration import EntryProjector
+
+AMAZON_FOLLOWUP_TOOL_NAMES = frozenset({
+    'serpapi_amazon_search',
+    'serpapi_search',  # Read-only compatibility for saved pre-rename turns.
+})
+
 
 def extract_trader_joes_followup(
     value,
@@ -754,3 +761,40 @@ def extract_amazon_followup(
         extracted['candidates'] = candidates
 
     return extracted
+
+
+# Tools whose whole follow-up entry comes from one projector. Tools handled by
+# the extend_* helpers above stay wired in the facade.
+ENTRY_PROJECTORS = {
+    **dict.fromkeys(
+        ('serpapi_trader_joes_search', 'serpapi_trader_joes_product'),
+        EntryProjector(
+            lambda value, max_candidates, _helpers: extract_trader_joes_followup(value, max_candidates),
+            history_candidates=10,
+        ),
+    ),
+    **dict.fromkeys(
+        ('serpapi_walmart_search', 'serpapi_walmart_product'),
+        EntryProjector(
+            lambda value, max_candidates, helpers: extract_walmart_followup(
+                value, max_candidates,
+                truncate_text=helpers.truncate_text,
+                bound_structured_value=helpers.bound_structured_value,
+            ),
+            history_candidates=10,
+        ),
+    ),
+    # Discovery and product-detail runs share one saved shortlist.
+    **dict.fromkeys(
+        sorted(AMAZON_FOLLOWUP_TOOL_NAMES),
+        EntryProjector(
+            lambda value, max_candidates, helpers: extract_amazon_followup(
+                value, max_candidates,
+                truncate_text=helpers.truncate_text,
+                compact_scalar=helpers.compact_scalar,
+            ),
+            attach_request=False,
+            output_key='serpapi_amazon_search',
+        ),
+    ),
+}

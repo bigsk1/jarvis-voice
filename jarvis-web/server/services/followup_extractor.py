@@ -65,6 +65,15 @@ from .followup import local_travel as _local_travel_followup
 from .followup import media as _media_followup
 from .followup import search as _search_followup
 from .followup import shopping as _shopping_followup
+from .followup.registration import FollowupHelpers, merge_entry_projectors
+
+# Tools whose family module builds the whole entry. extract_followup_data
+# looks them up once the request context is known.
+_ENTRY_PROJECTORS = merge_entry_projectors(
+    _local_travel_followup.ENTRY_PROJECTORS,
+    _search_followup.ENTRY_PROJECTORS,
+    _shopping_followup.ENTRY_PROJECTORS,
+)
 
 # URL extractor for text-oriented MCP results whose content is buried inside
 # raw[].text JSON blobs and full_text.
@@ -80,13 +89,13 @@ _MCP_FETCH_CONTENT_INFO_RE = re.compile(
     re.IGNORECASE,
 )
 
+_AMAZON_FOLLOWUP_TOOL_NAMES = _shopping_followup.AMAZON_FOLLOWUP_TOOL_NAMES
 # Tools whose follow-up shape is handled by a dedicated branch below. Listed
 # here so the generic results[]/items[] fallback skips them (otherwise it
 # would overwrite or duplicate what the dedicated branch produced).
-_AMAZON_FOLLOWUP_TOOL_NAMES = frozenset({
-    'serpapi_amazon_search',
-    'serpapi_search',  # Read-only compatibility for saved pre-rename turns.
-})
+# Keep this explicit per tool rather than deriving it from the extend_* calls:
+# serpapi_maps_search has an extender and still takes its saved place
+# candidates from the generic fallback.
 _DEDICATED_FOLLOWUP_BRANCHES = (
     'audio_voices',
     'weather',
@@ -3173,6 +3182,13 @@ def _restore_apify_trace_results(data: dict) -> dict:
     return restored
 
 
+_ENTRY_HELPERS = FollowupHelpers(
+    truncate_text=_truncate_followup_text,
+    bound_structured_value=_bounded_structured_followup_value,
+    compact_scalar=_compact_generic_scalar,
+)
+
+
 def extract_followup_data(data: dict, max_candidates: int | None = None) -> dict | None:
     """
     Extract key data from tool results that enables follow-up actions.
@@ -3383,34 +3399,16 @@ def extract_followup_data(data: dict, max_candidates: int | None = None) -> dict
                 followup[key] = extracted
             continue
         request_context = _extract_generic_tool_request(data, key)
-        if key == 'serpapi_airbnb_search':
-            extracted = _local_travel_followup.extract_airbnb_followup(
-                value, 10 if max_candidates == FOLLOWUP_DEFAULT_MAX_CANDIDATES else max_candidates,
-            )
+        entry = _ENTRY_PROJECTORS.get(key)
+        if entry is not None:
+            shortlist = max_candidates
+            if entry.history_candidates is not None and max_candidates == FOLLOWUP_DEFAULT_MAX_CANDIDATES:
+                shortlist = entry.history_candidates
+            extracted = entry.project(value, shortlist, _ENTRY_HELPERS)
             if extracted:
-                if request_context:
+                if entry.attach_request and request_context:
                     extracted['request'] = request_context
-                followup[key] = extracted
-            continue
-        if key in {'serpapi_trader_joes_search', 'serpapi_trader_joes_product'}:
-            extracted = _shopping_followup.extract_trader_joes_followup(
-                value, 10 if max_candidates == FOLLOWUP_DEFAULT_MAX_CANDIDATES else max_candidates,
-            )
-            if extracted:
-                if request_context:
-                    extracted['request'] = request_context
-                followup[key] = extracted
-            continue
-        if key in {'serpapi_walmart_search', 'serpapi_walmart_product'}:
-            extracted = _shopping_followup.extract_walmart_followup(
-                value, 10 if max_candidates == FOLLOWUP_DEFAULT_MAX_CANDIDATES else max_candidates,
-                truncate_text=_truncate_followup_text,
-                bound_structured_value=_bounded_structured_followup_value,
-            )
-            if extracted:
-                if request_context:
-                    extracted['request'] = request_context
-                followup[key] = extracted
+                followup[entry.output_key or key] = extracted
             continue
         bound_arguments = _workflow_source_arguments(value) if key in _SOURCE_RESULT_TOOLS else None
         if bound_arguments is not None:
@@ -3453,24 +3451,6 @@ def extract_followup_data(data: dict, max_candidates: int | None = None) -> dict
                     if source_ref:
                         extracted['source_stash_ref'] = source_ref
                 followup[key] = extracted
-            continue
-        if key == 'bookmark_search':
-            extracted = _search_followup.project_bookmark_runs(
-                value, max_candidates, truncate_text=_truncate_followup_text,
-            )
-            if request_context:
-                extracted['request'] = request_context
-            if extracted:
-                followup[key] = extracted
-            continue
-        if key in _AMAZON_FOLLOWUP_TOOL_NAMES:
-            extracted = _shopping_followup.extract_amazon_followup(
-                value, max_candidates,
-                truncate_text=_truncate_followup_text,
-                compact_scalar=_compact_generic_scalar,
-            )
-            if extracted:
-                followup['serpapi_amazon_search'] = extracted
             continue
         # List-shaped tool payloads: normalize to dict with results[] (no per-tool registry).
         if isinstance(value, list):

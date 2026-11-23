@@ -15,6 +15,8 @@ except ModuleNotFoundError as exc:
         raise
     from lib.serpapi_airbnb_context import project_airbnb_data
 
+from .registration import EntryProjector
+
 
 def extract_airbnb_followup(value, max_candidates: int) -> dict:
     """Use the same date/price projection as immediate model context, including repeated runs."""
@@ -652,3 +654,13 @@ def extend_flight_search(
                 candidates.append(candidate)
         if candidates:
             extracted['candidates'] = candidates
+
+
+# Tools whose whole follow-up entry comes from one projector. Tools handled by
+# the extend_* helpers above stay wired in the facade.
+ENTRY_PROJECTORS = {
+    'serpapi_airbnb_search': EntryProjector(
+        lambda value, max_candidates, _helpers: extract_airbnb_followup(value, max_candidates),
+        history_candidates=10,
+    ),
+}

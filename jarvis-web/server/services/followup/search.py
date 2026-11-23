@@ -7,6 +7,8 @@ Shared truncation and bounding policy remains in the public facade.
 
 from collections.abc import Callable
 
+from .registration import EntryProjector
+
 
 def project_bookmark_runs(value, max_candidates: int, *, truncate_text: Callable[[str, int], str]) -> dict:
     """Retain exact saved IDs and honest search semantics for follow-up reads."""
@@ -657,3 +659,14 @@ def extend_google_trending_now(
                 candidates.append(candidate)
         if candidates:
             extracted['candidates'] = candidates
+
+
+# Tools whose whole follow-up entry comes from one projector. Tools handled by
+# the extend_* helpers above stay wired in the facade.
+ENTRY_PROJECTORS = {
+    'bookmark_search': EntryProjector(
+        lambda value, max_candidates, helpers: project_bookmark_runs(
+            value, max_candidates, truncate_text=helpers.truncate_text,
+        ),
+    ),
+}
