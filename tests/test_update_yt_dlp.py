@@ -8,7 +8,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "bin" / "update-yt-dlp"
 
@@ -84,6 +83,8 @@ if sys.argv[1:4] == ['lock', '--upgrade-package', 'yt-dlp']:
     lock = repo / 'uv.lock'
     lock.write_text(lock.read_text().replace('2026.6.9', '2026.7.4').replace('0.7.0', '0.8.0'))
     raise SystemExit(0)
+if sys.argv[1:] == ['lock']:
+    raise SystemExit(0)
 if sys.argv[1:3] == ['pip', 'install']:
     for requirement in sys.argv:
         if requirement.startswith('yt-dlp[default]=='):
@@ -100,7 +101,7 @@ raise SystemExit(2)
     return repo, venv, command_log, env
 
 
-def test_updates_lock_and_installs_exact_yt_dlp_and_ejs_versions(tmp_path: Path):
+def test_updates_minimums_and_lock_and_installs_exact_versions(tmp_path: Path):
     repo, venv, command_log, env = _make_harness(tmp_path)
     pyproject_before = (repo / "pyproject.toml").read_text()
     requirements_before = (repo / "requirements.txt").read_text()
@@ -124,13 +125,33 @@ def test_updates_lock_and_installs_exact_yt_dlp_and_ejs_versions(tmp_path: Path)
     assert "Updated uv.lock: 2026.6.9 -> 2026.7.4" in result.stdout
     assert "No uv sync was run" in result.stdout
     commands = command_log.read_text(encoding="utf-8")
-    assert "lock --upgrade-package yt-dlp" in commands
+    assert commands.splitlines()[:2] == ['lock --upgrade-package yt-dlp', 'lock']
     assert f"pip install --python {venv / 'bin' / 'python'} yt-dlp[default]==2026.7.4 yt-dlp-ejs==0.8.0" in commands
     assert 'Jarvis venv: yt-dlp-ejs 0.8.0' in result.stdout
     assert " sync " not in f" {commands} "
     assert " --exact " not in f" {commands} "
-    assert (repo / "pyproject.toml").read_text() == pyproject_before
-    assert (repo / "requirements.txt").read_text() == requirements_before
+    assert (repo / "pyproject.toml").read_text() == pyproject_before.replace('>=2026.6.9', '>=2026.7.4')
+    assert (repo / "requirements.txt").read_text() == requirements_before.replace('>=2026.6.9', '>=2026.7.4')
+
+
+def test_failed_relock_restores_manifests_and_lock(tmp_path: Path):
+    repo, venv, command_log, env = _make_harness(tmp_path)
+    files = tuple(repo / name for name in ('pyproject.toml', 'requirements.txt', 'uv.lock'))
+    before = [path.read_bytes() for path in files]
+    fake_uv = command_log.parent / 'fake-bin' / 'uv'
+    fake_uv.write_text(fake_uv.read_text().replace(
+        "if sys.argv[1:] == ['lock']:\n    raise SystemExit(0)",
+        "if sys.argv[1:] == ['lock']:\n    raise SystemExit(1)",
+    ))
+
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), '--repo-root', str(repo), '--venv', str(venv)],
+        env=env, capture_output=True, text=True, check=False,
+    )
+
+    assert result.returncode == 1
+    assert [path.read_bytes() for path in files] == before
+    assert command_log.read_text().splitlines() == ['lock --upgrade-package yt-dlp', 'lock']
 
 
 def test_optional_smoke_url_requires_an_srt_transcript(tmp_path: Path):

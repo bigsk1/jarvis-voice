@@ -351,8 +351,9 @@ same-turn or later Web chat request can pass that reference directly to
 
 ### Updating yt-dlp safely
 
-Use the repository helper to update only the yt-dlp lock entry and install that
-exact version into `JARVIS_VENV` (default: `~/jarvis-venv`):
+Use the repository helper to resolve the latest stable yt-dlp, raise the minimum
+in both dependency manifests, and install the locked yt-dlp and EJS versions
+into `JARVIS_VENV` (default `~/jarvis-venv`).
 
 ```bash
 ./bin/update-yt-dlp
@@ -364,12 +365,10 @@ Optionally verify real English transcript extraction after the update:
 ./bin/update-yt-dlp --smoke-url "https://www.youtube.com/watch?v=VIDEO_ID"
 ```
 
-The helper deliberately does not run `uv sync` against the long-lived Jarvis
-environment, so unrelated packages are not removed. Routine updates change
-`uv.lock`; the minimum versions in `pyproject.toml` and `requirements.txt`
-should only be raised when an older yt-dlp release must be disallowed.
-Jarvis currently requires `yt-dlp[default]>=2026.10.26`; update both dependency
-files together when raising the minimum for YouTube compatibility.
+The helper uses a targeted install in the long-lived Jarvis environment. Each
+update records the same minimum in `pyproject.toml` and `requirements.txt` and
+refreshes `uv.lock` so fresh installs pick up current YouTube compatibility
+fixes. Use `--venv .venv` to target the repo's development environment instead.
 
 Security updates may also require changing a directly pinned dependency before
 running the helper. The [2026.10.21 release](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.10.21)

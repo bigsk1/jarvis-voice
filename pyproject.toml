@@ -76,7 +76,7 @@ dependencies = [
     "markdown-it-py[linkify]>=4.0.0",
     "pymupdf>=1.26.0",
     "spotipy>=2.25.0",
-    "yt-dlp[default]>=2026.10.26",
+    "yt-dlp[default]>=2026.11.23",
     "qrcode==8.2",
     "paramiko>=3.0.0",
     "yfinance>=1.1.0",

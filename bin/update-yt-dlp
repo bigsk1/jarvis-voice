@@ -6,15 +6,15 @@ It updates yt-dlp and its required dependencies in ``uv.lock``, installs yt-dlp'
 default extras with the exact locked yt-dlp/EJS versions into ``JARVIS_VENV``
 (default: ``~/jarvis-venv``), and optionally smoke-tests transcript extraction.
 
-Routine updates leave the minimum versions in pyproject.toml and
-requirements.txt unchanged. Raise those floors separately only when an older
-yt-dlp release must be explicitly disallowed.
+Each update raises the minimum in pyproject.toml and requirements.txt to the
+resolved stable version so fresh installs pick up YouTube compatibility fixes.
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -23,10 +23,13 @@ import tempfile
 import tomllib
 from pathlib import Path
 
-
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / 'lib'))
 from ytdlp_runtime import runtime_args, subprocess_environment  # noqa: E402
+
+_MINIMUM = re.compile(
+    rb'(?m)((?:^[ \t]*|["\'])yt-dlp\[default\]>=)[0-9]+(?:\.[0-9]+)+(?=["\'\s,;]|$)'
+)
 
 
 class UpdateError(RuntimeError):
@@ -93,6 +96,41 @@ def _installed_version(python_path: Path, *, cwd: Path, package_name: str = 'yt-
     return version or None
 
 
+def _update_lock_and_minimums(uv_path: str, repo_root: Path, env: dict[str, str]) -> tuple[str, str]:
+    lock_path = repo_root / 'uv.lock'
+    manifests = {
+        repo_root / name: (repo_root / name).read_bytes()
+        for name in ('pyproject.toml', 'requirements.txt')
+    }
+    for path, contents in manifests.items():
+        if len(_MINIMUM.findall(contents)) != 1:
+            raise UpdateError(f'Expected one yt-dlp[default] minimum in {path.name}')
+    original_lock = lock_path.read_bytes()
+
+    try:
+        _run([uv_path, 'lock', '--upgrade-package', 'yt-dlp'], cwd=repo_root, env=env)
+        resolved = _locked_version(lock_path)
+        new_version = resolved.encode('ascii')
+        updated = {
+            path: _MINIMUM.sub(lambda match: match[1] + new_version, contents)
+            for path, contents in manifests.items()
+        }
+        if updated != manifests:
+            for path, contents in updated.items():
+                if contents != manifests[path]:
+                    path.write_bytes(contents)
+            _run([uv_path, 'lock'], cwd=repo_root, env=env)
+            if _locked_version(lock_path) != resolved:
+                raise UpdateError('yt-dlp changed while locking the new minimum')
+            print(f'Updated yt-dlp minimum in both manifests to {resolved}.')
+        return resolved, _locked_version(lock_path, 'yt-dlp-ejs')
+    except (OSError, UpdateError, KeyboardInterrupt):
+        for path, contents in {**manifests, lock_path: original_lock}.items():
+            if not path.exists() or path.read_bytes() != contents:
+                path.write_bytes(contents)
+        raise
+
+
 def _lock_is_dirty(repo_root: Path) -> bool:
     if not (repo_root / ".git").exists() or not shutil.which("git"):
         return False
@@ -142,7 +180,7 @@ def _smoke_test_transcript(
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Update yt-dlp in uv.lock and install its default dependencies with "
+            "Update the yt-dlp minimum and lock, then install its default dependencies with "
             "exact locked yt-dlp/EJS versions into "
             "the long-lived Jarvis environment without running uv sync."
         )
@@ -223,13 +261,7 @@ def main(argv: list[str] | None = None) -> int:
         lock_env = os.environ.copy()
         lock_env.pop("UV_PROJECT_ENVIRONMENT", None)
         lock_env.pop("VIRTUAL_ENV", None)
-        _run(
-            [uv_path, "lock", "--upgrade-package", "yt-dlp"],
-            cwd=repo_root,
-            env=lock_env,
-        )
-        resolved_version = _locked_version(lock_path)
-        resolved_ejs = _locked_version(lock_path, 'yt-dlp-ejs')
+        resolved_version, resolved_ejs = _update_lock_and_minimums(uv_path, repo_root, lock_env)
 
         requirement = f"yt-dlp[default]=={resolved_version}"
         _run(
@@ -275,9 +307,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f'Jarvis venv: yt-dlp-ejs {installed_ejs}')
         print("No uv sync was run; unrelated Jarvis packages were preserved.")
         if resolved_version != previous_locked:
-            print("Review and commit uv.lock when ready.")
+            print("Review the manifests and uv.lock when ready.")
         return 0
-    except UpdateError as exc:
+    except (OSError, UpdateError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
