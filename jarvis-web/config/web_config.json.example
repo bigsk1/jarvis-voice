@@ -8,7 +8,6 @@
     "theme": "dark",
     "show_tool_details": true,
     "auto_scroll": true,
-    "sound_effects": true,
     "progress_events": true,
     "intelligence_reflections": true
   },

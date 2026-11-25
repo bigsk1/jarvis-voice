@@ -5761,6 +5761,12 @@ a.google-serp-source-title:focus-visible {
   accent-color: var(--accent-primary);
 }
 
+.sound-effects-preview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-sm);
+}
+
 .setting-value {
   display: inline-block;
   width: 45px;

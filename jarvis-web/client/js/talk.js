@@ -113,6 +113,13 @@ class TalkController {
   get active() { return this.session !== null; }
   ownsResponse(data) { return Boolean(data?.message_id && this.ownedRequests.has(data.message_id)); }
 
+  get soundEffectsScale() {
+    const s = this.session;
+    if (!s || s.paused) return 1;
+    if (s.phase === 'speaking') return s.capture ? 0 : 0.25;
+    return ['preparing', 'listening', 'interrupting', 'stopping', 'settling'].includes(s.phase) ? 0 : 1;
+  }
+
   _current(s, generation = s?.generation) {
     return this.session === s && s.generation === generation && this.socket.connected
       && s.mode === this.socket.mode && s.conversationId === (this.socket.conversationId || null)
@@ -120,6 +127,7 @@ class TalkController {
   }
 
   _render(message) {
+    this.app.sfx?.refreshLevel();
     const s = this.session;
     const labels = {
       preparing: 'Preparing microphone…', listening: 'Listening — speak, then pause',
@@ -267,6 +275,7 @@ class TalkController {
 
   _armBarge(s, source) {
     if (!s.capture || s.paused || s.bargePending) return;
+    this.app.sfx?.refreshLevel();
     s.capture.arm(source);
     s.stream.getAudioTracks().forEach(track => { track.enabled = true; });
     this._render();
@@ -299,6 +308,7 @@ class TalkController {
     if (!this._current(s) || s.paused || s.turn || this.chat.isProcessing) return;
     try {
       s.phase = 'listening';
+      this.app.sfx?.refreshLevel();
       s.stream.getAudioTracks().forEach(track => { track.enabled = true; });
       const preferred = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/ogg;codecs=opus', 'audio/webm'];
       const mimeType = preferred.find(type => MediaRecorder.isTypeSupported(type));

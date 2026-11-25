@@ -506,6 +506,27 @@
               <span class="setting-desc">Play audio responses in browser (uses current mode's TTS)</span>
             </div>
             <div class="setting-group">
+              <label class="setting-label" for="setting-sound-effects">Sound effects</label>
+              <label class="toggle">
+                <input type="checkbox" id="setting-sound-effects" aria-describedby="sound-effects-help">
+                <span class="toggle-slider"></span>
+              </label>
+              <span class="setting-desc" id="sound-effects-help">Browser-only. Saved as you change it.</span>
+            </div>
+            <div class="setting-group">
+              <label class="setting-label" for="setting-sound-effects-volume">Effects volume</label>
+              <input class="setting-range" type="range" id="setting-sound-effects-volume" min="0" max="100" value="30">
+              <span class="setting-value" id="sound-effects-volume-value" aria-hidden="true">30%</span>
+            </div>
+            <div class="setting-group">
+              <label class="setting-label" for="setting-sound-effects-sample">Sound sample</label>
+              <div class="sound-effects-preview">
+                <select class="setting-input" id="setting-sound-effects-sample"></select>
+                <button type="button" class="btn btn-secondary" id="preview-sound-effect">Play sample</button>
+              </div>
+              <span class="setting-desc" id="sound-effects-preview-status" role="status"></span>
+            </div>
+            <div class="setting-group">
               <label class="setting-label">Progress Events</label>
               <label class="toggle">
                 <input type="checkbox" id="setting-progress-events" checked>
@@ -1610,6 +1631,7 @@
   <script src="/js/background-tasks.js"></script>
   <script src="/js/webhook-integrations.js"></script>
   <script src="/js/prompt-library.js"></script>
+  <script src="/js/sfx.js"></script>
   <script src="/js/app.js"></script>
 </body>
 </html>

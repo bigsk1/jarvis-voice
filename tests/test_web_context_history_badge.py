@@ -180,6 +180,26 @@ for(const action of ['new','clear']) {
 """)
 
 
+def test_clear_chat_plays_cue_after_success_including_an_unsaved_draft():
+    run_browser(SETUP + r"""
+const cues=[];
+app.sfx={play: cue => cues.push(cue)};
+app._loadConversationHistory=()=>{};
+ui.refreshContextWindow=()=>{};
+sandbox.fetch=async () => ({json:async()=>({ok:false})});
+await app._clearChat();
+assert.deepEqual(cues, []);
+sandbox.fetch=async () => ({json:async()=>({ok:true})});
+await app._clearChat();
+assert.deepEqual(cues, ['clear']);
+client.conversationId=null;
+await app._clearChat();
+assert.deepEqual(cues, ['clear', 'clear']);
+app._startNewChat();
+assert.deepEqual(cues, ['clear', 'clear']);
+""")
+
+
 PANEL_SETUP = SETUP + r"""
 const documentEvents={}, windowEvents={}, viewportEvents={};
 sandbox.document.addEventListener=(name,callback,capture)=>documentEvents[name]={callback,capture};

@@ -62,6 +62,7 @@ data/task-workspaces/
 audio/
 *.wav
 *.mp3
+!/jarvis-web/client/assets/sounds/*.mp3
 *.ogg
 *.flac
 

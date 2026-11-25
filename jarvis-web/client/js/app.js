@@ -66,6 +66,12 @@ class JarvisApp {
    * Initialize the application
    */
   _initialize() {
+    if (window.JarvisSoundEffects) {
+      this.sfx = new window.JarvisSoundEffects(() => {
+        if (this.chat?.isDictating) return 0;
+        return Math.min(this.talk?.soundEffectsScale ?? 1, this.isPlaying ? 0.25 : 1);
+      });
+    }
     this.profileAppearance = window.ProfileAppearance ? new window.ProfileAppearance() : null;
     this.ntfyStatus = window.NtfyStatusCard ? new window.NtfyStatusCard() : null;
     this.notifications = window.NotificationsSettings ? new window.NotificationsSettings(this) : null;
@@ -110,6 +116,7 @@ class JarvisApp {
     });
     
     this.socket.on('sessionReady', (data) => {
+      this.sfx?.setServerDefault(data.sound_effects);
       this.profileAppearance?.load();
       console.log('[App] Session ready:', data);
       this.deployment = data.deployment === 'docker' ? 'docker' : 'native';
@@ -203,7 +210,12 @@ class JarvisApp {
       }
     });
     
+    this.socket.on('toolStart', (data) => {
+      if (this.sfx && this._canPlayRunCue(data)) this.sfx.play('tool');
+    });
+
     this.socket.on('response', (data) => {
+      const freshRunCue = this.sfx && this._canPlayRunCue(data);
       if (data.message_id) {
         this._completedResponseIds.add(data.message_id);
         if (this._completedResponseIds.size > 100) {
@@ -213,6 +225,10 @@ class JarvisApp {
       this._cancelStatusTTS();
       // Play audio if enabled and available
       const talkOwnsAudio = this.talk?.active || this.talk?.ownsResponse(data);
+      if (freshRunCue && !talkOwnsAudio && !data.cancelled && data.ok !== false
+          && !(this.audioEnabled && (data.audio_url || data.speech))) {
+        this.sfx?.play('reply');
+      }
       if (!talkOwnsAudio && this.audioEnabled && data.audio_url) {
         this._playAudio(data.audio_url, 'final');
       } else if (!talkOwnsAudio && this.audioEnabled && data.speech) {
@@ -280,6 +296,12 @@ class JarvisApp {
     for (const event of ['feedbackStart', 'feedbackComplete']) {
       this.socket.on(event, (data) => { this._feedbackRevision = data.feedback_revision; });
     }
+  }
+
+  _canPlayRunCue(data) {
+    return data.message_id && !this._pendingConversationLoad
+      && !this._completedResponseIds.has(data.message_id)
+      && (!data.conversation_id || data.conversation_id === this.socket.conversationId);
   }
 
   async _checkToolSyncWarning(mode) {
@@ -1170,6 +1192,7 @@ class JarvisApp {
    * Update speaker button state based on playback
    */
   _updateSpeakerButton() {
+    this.sfx?.refreshLevel();
     if (!this.speakerBtn) return;
     
     if (this.currentAudio) {
@@ -4254,6 +4277,7 @@ class JarvisApp {
         if (data.ok) {
           if (Number.isInteger(data.generation)) this.backgroundTasks?.generations.set(convId, data.generation);
           this.chat.clearChat();
+          this.sfx?.play('clear');
           this._loadConversationHistory();
           Utils.toast('Chat cleared', 'info');
         } else {
@@ -4264,6 +4288,7 @@ class JarvisApp {
       }
     } else {
       this._startNewChat();
+      this.sfx?.play('clear');
     }
   }
   

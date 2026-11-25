@@ -32,7 +32,6 @@ DEFAULT_CONFIG = {
         "theme": "dark",
         "show_tool_details": True,
         "auto_scroll": True,
-        "sound_effects": True,
         "progress_events": True,
         "intelligence_reflections": True
     },
@@ -136,3 +135,11 @@ def get_jarvis_setting(key: str, default=None):
         return get_config_value(key, default)
     except Exception:
         return default
+
+
+def get_sound_effects_default(startup_mode: str) -> bool:
+    """Resolve the installation default for browser UI sound effects."""
+    from config_loader import config_scope, get_bool
+
+    with config_scope(startup_mode):
+        return get_bool('JARVIS_WEB_SOUND_EFFECTS')

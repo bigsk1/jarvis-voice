@@ -1112,6 +1112,8 @@ class ChatUI {
     window.addEventListener('pagehide', () => this._cancelRecording({ silent: true }));
   }
 
+  get isDictating() { return Boolean(this._voiceSession); }
+
   _voiceContextIsCurrent(session) {
     return this._voiceSession === session && !session.controller.signal.aborted
       && !this._conversationLoadPending
@@ -1137,6 +1139,7 @@ class ChatUI {
       chunks: []
     };
     this._voiceSession = session;
+    window.jarvisApp?.sfx?.refreshLevel();
     this.micBtn.classList.add('preparing');
     this.micBtn.title = 'Preparing...';
     this.micBtn.setAttribute('aria-label', this.micBtn.title);
@@ -1330,6 +1333,7 @@ class ChatUI {
       if (session.recorder.state !== 'inactive') session.recorder.stop();
     }
     session.stream?.getTracks().forEach(track => track.stop());
+    window.jarvisApp?.sfx?.refreshLevel();
     this.isRecording = false;
     this.micBtn.classList.remove('recording', 'processing', 'ready', 'preparing');
     this.micBtn.title = 'Dictate a message';
@@ -3722,6 +3726,7 @@ class ChatUI {
     };
 
     // Commit the local UI only after the upload and socket handoff both succeed.
+    window.jarvisApp?.sfx?.play('send');
     this._pendingSend.element = this.addUserMessage(
       displayMessage,
       imagePayload,

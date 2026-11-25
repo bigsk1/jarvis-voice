@@ -2755,6 +2755,8 @@ Previous structured data:
             
             # Use startup mode as default for new sessions
             from ..app import get_startup_mode
+            from ..config import get_sound_effects_default
+
             default_mode = get_startup_mode()
             
             self.sessions[session_id] = {
@@ -2776,6 +2778,7 @@ Previous structured data:
                 'session_id': session_id,
                 'mode': default_mode,
                 'tools_count': tool_service.get_tool_count(),
+                'sound_effects': get_sound_effects_default(default_mode),
                 'deployment': (
                     'docker'
                     if os.environ.get('JARVIS_DEPLOYMENT', '').strip().lower() == 'docker'

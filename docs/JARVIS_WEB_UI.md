@@ -796,6 +796,7 @@ not keep showing the startup mode's catalog.
 
 ### Settings Panel
 - **General Tab**: Mode (cloud/local), TTS toggle, mode-aware help text
+- **Sound effects**: In General, enable UI cues, set their volume, and use **Play sample** to compare alternate takes. These controls save immediately in this browser. You can audition sounds while automatic effects are off.
 - **AI Config Tab**: LLM provider/model dropdowns (per-mode), Image provider, Video provider, Music provider, History limit, Reset button
 - **Tools Tab**: Blocked tools list, add/remove UI, blocked/MCP visual indicators
 - **Prompts Tab**: Browse shared prompts and create or edit personal overrides
@@ -808,6 +809,20 @@ not keep showing the startup mode's catalog.
 ---
 
 ## 🔍 Key Implementation Details
+
+### Sound effects
+
+Sound effects default to off. To opt new browsers in, set
+`JARVIS_WEB_SOUND_EFFECTS=true` in the Web server's startup mode env file.
+A saved browser setting takes precedence in either chat mode. Speech playback
+has separate controls and does not affect the saved effects volume.
+
+The full boot cue can play once per page after a click or keypress. A short
+click plays when you send a message, and a swish plays when you clear the chat
+with 🧻. The other cues mark tool starts and text replies. Tool
+ticks are spaced at least 350 ms apart. Effects get quieter during speech and
+stop while Talk or dictation has the microphone open, including Speak to
+interrupt during an answer.
 
 ### Status Updates
 
