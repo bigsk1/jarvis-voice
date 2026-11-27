@@ -84,6 +84,7 @@ FEATURE_PARAMETERS = {
         "range_name": {"type": "string"},
         "source_range": _nullable("string"),
         "paste_type": {"type": "string", "default": "PASTE_NORMAL"},
+        "file_path": {"type": "string", "default": None},
     },
     "modify_doc_text": {
         "document_id": {"type": "string"},
@@ -94,6 +95,15 @@ FEATURE_PARAMETERS = {
         "heading_level": _nullable("integer"),
         "tab_id": _nullable("string"),
         "end_of_segment": {"type": "boolean", "default": False},
+        "write_mode": {"type": "string", "default": "EDIT"},
+    },
+    "find_and_replace_doc": {
+        "document_id": {"type": "string"},
+        "write_mode": {"type": "string", "default": "EDIT"},
+    },
+    "search_contacts": {
+        "query": {"type": "string"},
+        "source": {"type": "string", "enum": ["saved", "other"], "default": "saved"},
     },
     "get_doc_as_markdown": {
         "document_id": {"type": "string"},
@@ -224,6 +234,7 @@ FEATURE_PARAMETERS = {
     },
     "batch_update_doc": {
         "document_id": {"type": "string"},
+        "write_mode": {"type": "string", "default": "EDIT"},
         "operations": {"type": "array", "items": {"anyOf": [{
             "type": "object", "properties": {
                 "type": {"type": "string", "const": "insert_person"},
@@ -311,11 +322,13 @@ def test_feature_metadata_preserves_provider_schemas_and_account_binding(tool_na
     schema = registry.get_tool(PREFIX + tool_name)
     assert schema is not None
     assert schema.description.endswith(f"Upstream {tool_name} contract.")
-    expected = FEATURE_PARAMETERS[tool_name]
+    expected = {name: contract for name, contract in FEATURE_PARAMETERS[tool_name].items()
+                if name != "file_path"}
     properties = schema.parameters["properties"]
     bridge_fields = {
         "get_gmail_message_content": {"stash", "stash_space_id"},
         "create_drive_file": {"stash_ref"},
+        "modify_sheet_values": {"stash_ref"},
     }.get(tool_name, set())
     assert properties.keys() == expected.keys() | bridge_fields
     for name, contract in expected.items():
@@ -333,6 +346,16 @@ def test_feature_metadata_preserves_provider_schemas_and_account_binding(tool_na
         assert projections[0]["properties"]["direction"]["enum"] == ["auto", "ltr", "rtl"]
     assert schema.permissions["dangerous"] is True
     assert schema.permissions["auto_approve"] is True
+
+
+def test_sheet_import_guidance_exposes_the_stash_file_source():
+    schema = _registry().get_tool(PREFIX + "modify_sheet_values")
+    assert schema is not None
+    assert "stash_ref" in schema.parameters["properties"]
+    assert "file_path" not in schema.parameters["properties"]
+    assert "UTF-8 CSV or TSV" in schema.description
+    assert "value_input_option=RAW" in schema.description
+    assert "Public URLs" not in schema.description
 
 
 @pytest.mark.parametrize(("tool_name", "argument"), [
@@ -578,8 +601,8 @@ def test_image_guidance_uses_stash_analysis_instead_of_claiming_automatic_vision
 
 def test_current_catalog_keeps_calendar_and_slide_replacements():
     fixture = json.loads((ROOT / "tests/fixtures/google_workspace_tool_names.json").read_text())
-    assert fixture['image'].endswith(':2.6.0')
-    assert fixture['upstream_commit'] == '21ad3daa6562ee09c6f39ab6a8b0e9150c449c69'
+    assert fixture['image'].endswith(':2.7.1')
+    assert fixture['upstream_commit'] == '6df4ad5a9fd1209f1e946c12cdffa64226b5f694'
     assert len(fixture['tools']) == len(set(fixture['tools'])) == 110
     assert 'render_page_to_image' in fixture['tools']
     assert 'get_presentation' in fixture['tools']

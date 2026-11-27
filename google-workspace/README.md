@@ -2,7 +2,7 @@
 
 Jarvis can use a dedicated **consumer Gmail account** through
 [Google Workspace MCP](https://github.com/taylorwilsdon/google_workspace_mcp).
-The pinned v2.6.0 container exposes 110 tools in its complete tier for Gmail,
+The pinned v2.7.1 container exposes 110 tools in its complete tier for Gmail,
 Drive, Calendar, Docs, Sheets, Slides, Forms, Tasks, Contacts and Apps Script.
 This standalone Compose project is optional. A fresh clone has the MCP ENV
 gate off and never connects to or starts this service.
@@ -542,7 +542,43 @@ stored vector below the dense threshold does not gain this exception. `BLOCKED_T
 excluded. Changing enablement, credentials or profiles still needs the normal
 registry reload; temporary downtime no longer requires restarting Jarvis.
 
-## Upgrading to 2.6.0
+## Upgrading to 2.7.1
+
+Run `bin/jarvis-google start` and `bin/jarvis-google check --live`. Refresh Tool
+RAG and reload the registries for the enabled Jarvis modes to pick up the new
+schemas. From v2.6.0, the 110 tool names and existing required inputs are
+carried forward. The container reuses its private token, grants and storage.
+
+- **Docs:** Pass `write_mode="SUGGEST"` to `modify_doc_text`,
+  `find_and_replace_doc` or `batch_update_doc` when edits should be reviewed
+  first. `EDIT` remains the default. If Google cannot confirm a suggestion,
+  check the document and its version history before retrying. Empty
+  Markdown no longer clears the target tab during a replacement.
+- **Sheets:** Write UTF-8 CSV or TSV rows into an existing sheet with
+  `modify_sheet_values(stash_ref=..., range_name="Sheet1!A2",
+  value_input_option="RAW")`. Use the actual sheet name and inspect the
+  destination before overwriting cells. Omit `values`, `chips`,
+  `source_range` and `clear_values=true` for this import. `RAW` keeps file
+  cells literal. Jarvis stages the selected Stash file for the upstream tool
+  and cleans up its staged copy after the call.
+- **Contacts:** `search_contacts(source="other")` searches people Google
+  saved automatically outside the regular address book. It needs the new
+  `contacts.other.readonly` Google scope. Re-consent if Google asks when
+  using this feature. Saved contacts remain the default. Contact group
+  membership changes now count only the distinct members the API applied.
+- **Apps Script:** Deleting a script project from a shared drive now checks
+  that the supplied ID is an Apps Script project. Upstream deletion bypasses
+  Trash.
+
+Jarvis continues to discover and describe tools through its registry and Tool
+RAG. The optional upstream `WORKSPACE_MCP_SERVER_INSTRUCTIONS` and
+`WORKSPACE_MCP_ALWAYS_LOAD_TOOLS` settings are left unset. Rate-limit and quota
+errors now direct the client to retry later.
+See the [2.7.0](https://github.com/taylorwilsdon/google_workspace_mcp/releases/tag/v2.7.0)
+and [2.7.1](https://github.com/taylorwilsdon/google_workspace_mcp/releases/tag/v2.7.1)
+release notes.
+
+### Earlier 2.6.0 migration notes
 
 Rebuild with `bin/jarvis-google start`, then run
 `bin/jarvis-google check --live`. Sync Tool RAG and reload the registry for each

@@ -648,7 +648,13 @@ def extend_workspace_schema(tool_name: str, parameters: dict, description: str) 
                 props[key]["description"] = "Public HTTP(S) source URL. Use stash_ref for a Jarvis-local file; file:// container paths are not accepted."
         props.pop("file_path", None)
         parameters["required"] = [key for key in parameters.get("required", []) if key != "file_path"]
-        hints.append("For a file already in Jarvis Stash, use stash_ref. Public URLs and inline content remain supported; do not guess container paths.")
+        if tool_name == "modify_sheet_values":
+            hints.append("To write a UTF-8 CSV or TSV from Jarvis Stash into this sheet, pass stash_ref "
+                         "and a sheet-qualified range_name, which can be the first destination cell. "
+                         "Omit values, chips, source_range and clear_values. Use value_input_option=RAW "
+                         "for literal source cells. Inspect affected cells before overwriting them.")
+        else:
+            hints.append("For a file already in Jarvis Stash, use stash_ref. Public URLs and inline content remain supported; do not guess container paths.")
     return (" ".join(hints) + "\n\n" + description) if hints else description
 
 

@@ -15,12 +15,22 @@ leave a fresh clone usable. Preserve the pinned container digest, explicit
 environment allowlist, private storage, localhost binding and Bearer wrapper.
 Keep complete-tier/full-access tools unless the user requests different access.
 Consumer accounts cannot use Workspace Chat or domain-wide delegation.
-The digest-pinned v2.6.0 base uses the existing Jarvis runtime entrypoint for
+The digest-pinned v2.7.1 base uses the existing Jarvis runtime entrypoint for
 Bearer auth, file staging, OAuth access-log suppression and Apps Script execution
 protections. Keep stateful HTTP on this single instance. The upstream optional
 `WORKSPACE_MCP_STATELESS_HTTP` flag serves load-balanced deployments.
 Recheck actual image packages on later upgrades rather than assuming a tag is
 advisory-free or restoring obsolete overlay pins.
+
+For v2.7.1, Docs `modify_doc_text`, `find_and_replace_doc` and
+`batch_update_doc` use direct edits by default. Pass `write_mode="SUGGEST"`
+for requested suggestions and inspect the document/version history before
+retrying an uncertain write. Import UTF-8 CSV/TSV into an existing Sheet through
+`modify_sheet_values(stash_ref=..., range_name=...)`; use a sheet-qualified
+destination and `value_input_option="RAW"` for literal cells. Other contacts
+search needs `contacts.other.readonly` and may require operator consent. Leave
+`WORKSPACE_MCP_SERVER_INSTRUCTIONS` and `WORKSPACE_MCP_ALWAYS_LOAD_TOOLS` unset
+for the existing Jarvis discovery and Tool RAG path.
 
 Check credentials by presence only. Use an existing authorized OAuth client if
 available; account/app passwords cannot replace it. If Google Cloud administration
