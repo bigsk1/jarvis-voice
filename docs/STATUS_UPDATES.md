@@ -187,6 +187,11 @@ only.
 Current examples live in `config/cloud.env.example` and
 `config/local.env.example`.
 
+Set `JARVIS_WAKE_STATUS_UPDATE_DEBOUNCE_MS=2500` in the selected mode file to
+give the native wake listener 2.5 seconds before speaking a progress update.
+An empty value uses `STATUS_UPDATE_DEBOUNCE_MS`. The override applies on the next
+native wake request.
+
 ```bash
 STATUS_UPDATES_ENABLED=true
 STATUS_UPDATE_INTERVAL=18

@@ -37,7 +37,7 @@ mkdir -p "$AUDIO_DIR/mic"
 mkdir -p "$AUDIO_DIR/tts"
 mkdir -p "$AUDIO_DIR/logs"
 
-configure_wake_response_style() {
+configure_wake_overrides() {
     local wake_style="${JARVIS_WAKE_RESPONSE_STYLE:-auto}"
 
     case "${wake_style,,}" in
@@ -55,6 +55,10 @@ configure_wake_response_style() {
 
     if [ -n "${JARVIS_WAKE_MULTI_TURN_WORD_LIMIT:-}" ]; then
         export JARVIS_OVERRIDE_JARVIS_MULTI_TURN_WORD_LIMIT="$JARVIS_WAKE_MULTI_TURN_WORD_LIMIT"
+    fi
+
+    if [ -n "${JARVIS_WAKE_STATUS_UPDATE_DEBOUNCE_MS:-}" ]; then
+        export JARVIS_OVERRIDE_STATUS_UPDATE_DEBOUNCE_MS="$JARVIS_WAKE_STATUS_UPDATE_DEBOUNCE_MS"
     fi
 }
 
@@ -117,7 +121,7 @@ echo "$TRANSCRIPT" > "$TRANSCRIPT_FILE"
 
 # Process through orchestrator
 echo "🧠 Processing with orchestrator..."
-configure_wake_response_style
+configure_wake_overrides
 # Read the completed JSON answer as soon as it is flushed. Wait for cleanup on exit.
 exec {ORCH_REPLY_FD}< <(exec python3 "$ORCHESTRATOR" local "$TRANSCRIPT" \
     --json --voice-progress --request-source voice --reply-before-cleanup 2>/dev/null)

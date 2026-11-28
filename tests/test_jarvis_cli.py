@@ -242,7 +242,10 @@ def test_tts_failure_keeps_successful_work_and_reports_delivery_error(runner, mo
 
 @pytest.mark.parametrize('script', ['question-orchestrator.sh', 'question-orchestrator-local.sh'])
 @pytest.mark.parametrize(('ok', 'status'), [('true', 0), ('false', 1)])
-def test_voice_wrapper_speaks_before_cleanup_and_preserves_result_status(tmp_path, script, ok, status):
+@pytest.mark.parametrize('wake_debounce', ['', '2500'])
+def test_voice_wrapper_speaks_before_cleanup_and_preserves_result_status(
+    tmp_path, script, ok, status, wake_debounce,
+):
     import shutil
     import time
 
@@ -256,7 +259,13 @@ def test_voice_wrapper_speaks_before_cleanup_and_preserves_result_status(tmp_pat
     release = tmp_path / 'release-cleanup'
     cleaned = tmp_path / 'cleaned'
     shutil.copyfile(ROOT / 'bin' / script, checkout / 'bin' / script)
-    (checkout / 'lib/config_loader.sh').write_text('load_config() { AUDIO_DIR="$TEST_AUDIO_DIR"; }\n')
+    (checkout / 'lib/config_loader.sh').write_text(
+        'load_config() {\n'
+        '    AUDIO_DIR="$TEST_AUDIO_DIR"\n'
+        '    export STATUS_UPDATE_DEBOUNCE_MS=250\n'
+        '    export JARVIS_WAKE_STATUS_UPDATE_DEBOUNCE_MS="$TEST_WAKE_DEBOUNCE"\n'
+        '}\n'
+    )
     for mode_script in ('say.sh', 'say-local.sh'):
         path = checkout / 'bin' / mode_script
         path.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$1" > "$TEST_SPOKEN_FILE"\n')
@@ -270,6 +279,8 @@ case "$1" in
    [[ " $* " == *" --voice-progress "* ]] || exit 2
    [[ " $* " == *" --request-source voice "* ]] || exit 2
    [[ " $* " == *" --reply-before-cleanup "* ]] || exit 2
+   [[ "${JARVIS_OVERRIDE_STATUS_UPDATE_DEBOUNCE_MS-}" == "$TEST_WAKE_DEBOUNCE" ]] || exit 2
+   [[ "$STATUS_UPDATE_DEBOUNCE_MS" == "250" ]] || exit 2
    printf '{"ok":%s,"speech":"Fixture speech."}\\n' "$TEST_RESULT_OK"
    for ((attempt=0; attempt<600; attempt++)); do
      if [[ -e "$TEST_RELEASE_CLEANUP" ]]; then
@@ -284,11 +295,13 @@ case "$1" in
 esac
 ''')
     fake_python.chmod(0o755)
+    env = dict(os.environ, PATH=f"{fake_bin}:{os.environ['PATH']}", TEST_AUDIO_DIR=str(audio),
+               TEST_SPOKEN_FILE=str(spoken), TEST_RELEASE_CLEANUP=str(release), TEST_CLEANED=str(cleaned),
+               TEST_RESULT_OK=ok, TEST_RESULT_STATUS=str(status), TEST_WAKE_DEBOUNCE=wake_debounce)
+    env.pop('JARVIS_OVERRIDE_STATUS_UPDATE_DEBOUNCE_MS', None)
     with subprocess.Popen(
         ['bash', str(checkout / 'bin' / script), 'test question'],
-        env=dict(os.environ, PATH=f"{fake_bin}:{os.environ['PATH']}", TEST_AUDIO_DIR=str(audio),
-                 TEST_SPOKEN_FILE=str(spoken), TEST_RELEASE_CLEANUP=str(release), TEST_CLEANED=str(cleaned),
-                 TEST_RESULT_OK=ok, TEST_RESULT_STATUS=str(status)),
+        env=env,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     ) as process:
         try:
