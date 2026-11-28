@@ -2110,6 +2110,7 @@ class ContextAssembler:
                     "id",
                     "tmdb_id",
                     "original_title",
+                    "original_language",
                     "release_date",
                     "first_air_date",
                     "year",

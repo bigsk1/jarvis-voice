@@ -48,6 +48,7 @@
           "properties": {
             "title": {"type": "string", "maxLength": 300},
             "year": {"type": "integer"},
+            "language": {"type": "string", "maxLength": 2},
             "ids": {
               "type": "object",
               "properties": {
@@ -93,6 +94,11 @@
         "type": "string",
         "maxLength": 30,
         "description": "Optional Trakt community-rating percentage range."
+      },
+      "original_language": {
+        "type": "string",
+        "pattern": "^(?:[a-z]{2}|any)$",
+        "description": "Original production language for recommendation and night-context actions. Omit to use the configured recommendation default. Pass a two-letter code for an explicitly requested language, or any for an explicitly unrestricted request. Applies to both account and supplied public candidates."
       },
       "ignore_watched": {
         "type": "boolean",

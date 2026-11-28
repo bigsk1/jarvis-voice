@@ -14,8 +14,10 @@ from urllib.parse import quote
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lib"))
 from config_loader import load_config
+from media_language import matches_media_language
 from trakt_movies import (
     TraktAPIError,
+    _apply_recommendation_language,
     _bounded_text,
     _escape_search_query,
     _normalize_genres,
@@ -308,6 +310,8 @@ def _filter_params(
     input_data: dict[str, Any],
     inferred_genres: list[str] | None = None,
     inferred_excluded_genres: list[str] | None = None,
+    *,
+    filter_language: bool = False,
 ) -> dict[str, Any]:
     params: dict[str, Any] = {}
     genres = _normalize_genres(input_data.get("genres")) or list(inferred_genres or [])
@@ -324,10 +328,14 @@ def _filter_params(
         value = _bounded_text(input_data.get(field))
         if value:
             params[field] = value
+    if filter_language:
+        _apply_recommendation_language(input_data, params)
     return params
 
 
 def _show_matches_filters(show: dict[str, Any], filters: dict[str, Any]) -> bool:
+    if not matches_media_language(show.get("language"), filters.get("original_language")):
+        return False
     genres = {str(value).lower() for value in show.get("genres") or []}
     requested_genres = {
         value.strip().lower()
@@ -457,7 +465,9 @@ def _recommend(client: TraktClient, input_data: dict[str, Any]) -> dict[str, Any
 
     inferred_excluded_genres = _infer_excluded_genres(request)
     genre_hints = _normalize_genres(input_data.get("genres")) or _infer_genres(request)
-    filters = _filter_params(input_data, genre_hints, inferred_excluded_genres)
+    filters = _filter_params(
+        input_data, genre_hints, inferred_excluded_genres, filter_language=True
+    )
     excluded_genres = {
         value.strip()
         for value in str(filters.get("exclude_genres") or "").split(",")
@@ -694,6 +704,7 @@ def execute_action(client: TraktClient, input_data: dict[str, Any]) -> dict[str,
         return _standard_list_payload(action, query, results, client)
 
     if action in {"details", "related", "videos"}:
+        filters = _filter_params(input_data, filter_language=True) if action == "related" else {}
         identifier, resolved_show = _resolve_show_for_action(client, show_id or None, query or None)
         if action == "details":
             show = resolved_show or {}
@@ -702,7 +713,6 @@ def execute_action(client: TraktClient, input_data: dict[str, Any]) -> dict[str,
                 "show": show,
             }
         if action == "related":
-            filters = _filter_params(input_data)
             rows = client.get(
                 f"/shows/{quote(identifier, safe='')}/related",
                 {
@@ -715,6 +725,8 @@ def execute_action(client: TraktClient, input_data: dict[str, Any]) -> dict[str,
             results = [show for show in results if _show_matches_filters(show, filters)][:max_results]
             payload = _standard_list_payload(action, query or identifier, results, client)
             payload["resolved_show"] = resolved_show
+            if original_language := filters.get("original_language"):
+                payload["filters_used"] = {"original_language": original_language}
             return payload
         rows = client.get(f"/shows/{quote(identifier, safe='')}/videos")
         title = resolved_show.get("title") if resolved_show else query or identifier

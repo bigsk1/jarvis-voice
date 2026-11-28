@@ -59,6 +59,12 @@ per dataset, not to the total combined model prompt.
 
 ### Radar delivery history and watch health
 
+Both upcoming radars use the active mode's `JARVIS_MEDIA_ORIGINAL_LANGUAGE`
+setting during TMDB discovery. Set it to `en` for original-English picks.
+The same preference applies to interactive movie and TV recommendations,
+including Trakt recommendations. If no eligible pick remains, the radar's
+discovery validation stops the run before Canvas or email.
+
 The movie and TV radar recipes call `watch_state` through the normal workflow
 executor. Each uses one permanent sent-ID ledger, shared across cloud/local
 mode and all requested genres, under `upcoming_movie_radar` or

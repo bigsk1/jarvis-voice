@@ -433,6 +433,23 @@ def test_runtime_prompt_routes_live_flight_status_through_generic_web_search(ver
     assert "If web search is unavailable, do not guess" in prompt
 
 
+@pytest.mark.parametrize("language", [None, "en"])
+def test_runtime_prompt_uses_configured_media_language_for_recommendations(language):
+    with (
+        patch("router_v2.load_config"),
+        patch.object(LLMRouter, "_create_provider", return_value=MagicMock(model="test-model")),
+        patch("router_v2.load_model_prompt_override", return_value=None),
+        patch("router_v2.append_profile_card_for_router_direct_answer", side_effect=lambda prompt: prompt),
+        patch("router_v2.resolve_media_language", return_value=language),
+    ):
+        prompt = LLMRouter(mode="cloud", registry=MagicMock()).system_prompt
+
+    assert ("MOVIE AND TV RECOMMENDATIONS" in prompt) is bool(language)
+    if language:
+        assert "whose original language is en" in prompt
+        assert "explicit language request" in prompt
+
+
 @pytest.mark.parametrize("version", available_router_prompt_versions())
 @pytest.mark.parametrize("provider,mode", [
     ("openai", "cloud"), ("anthropic", "cloud"), ("xai", "cloud"),

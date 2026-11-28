@@ -17,6 +17,7 @@ import requests
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lib"))
 from config_loader import get_config_value, load_config
 from http_client import http_request
+from media_language import matches_media_language, resolve_media_language
 from trakt_movies import (
     API_BASE_URL,
     _safe_int,
@@ -300,12 +301,12 @@ def _normalize_workflow_candidate(row: Any, *, is_show: bool) -> dict[str, Any] 
 
 
 def _normalize_recommendations(
-    rows: Any, *, is_show: bool, max_results: int
+    rows: Any, *, is_show: bool, max_results: int, original_language: str | None
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for row in rows or []:
         item = _normalize_workflow_candidate(row, is_show=is_show)
-        if item:
+        if item and matches_media_language(item.get("language"), original_language):
             item["source_signals"] = ["account_recommendation"]
             results.append(item)
         if len(results) >= max_results:
@@ -541,6 +542,10 @@ def execute_action(client: TraktAccountClient, args: dict[str, Any]) -> dict[str
     }:
         is_show = action in {"show_recommendations", "tv_night_context"}
         is_night_context = action.endswith("_night_context")
+        try:
+            original_language = resolve_media_language(args.get("original_language"))
+        except ValueError as exc:
+            raise TraktAccountError(str(exc)) from exc
         ignore_watched = bool(args.get("ignore_watched", True))
         request = str(args.get("request") or "")[:800]
         genres = _clean_genres(args.get("genres"))
@@ -560,6 +565,8 @@ def execute_action(client: TraktAccountClient, args: dict[str, Any]) -> dict[str
             "ignore_collected": str(bool(args.get("ignore_collected", False))).lower(),
             "ignore_watchlisted": str(bool(args.get("ignore_watchlisted", False))).lower(),
         }
+        if original_language:
+            params["limit"] = min(max_results * 3, 50)
         for key, value in {
             "genres": ",".join(genres),
             "years": str(args.get("years") or "")[:30],
@@ -575,6 +582,7 @@ def execute_action(client: TraktAccountClient, args: dict[str, Any]) -> dict[str
             rows,
             is_show=is_show,
             max_results=max_results,
+            original_language=original_language,
         )
         public_candidates = [
             item
@@ -584,6 +592,7 @@ def execute_action(client: TraktAccountClient, args: dict[str, Any]) -> dict[str
                 else []
             )
             if (item := _normalize_workflow_candidate(row, is_show=is_show))
+            and matches_media_language(item.get("language"), original_language)
         ]
         watched_items_checked = 0
         watched_pages_checked = 0
@@ -601,6 +610,9 @@ def execute_action(client: TraktAccountClient, args: dict[str, Any]) -> dict[str
             )
 
         eligible_candidates = _dedupe_candidates(public_candidates + account_candidates)
+        filters_used = dict(params)
+        if original_language:
+            filters_used["original_language"] = original_language
         payload = _common_payload(action, client)
         payload.update(
             {
@@ -612,7 +624,7 @@ def execute_action(client: TraktAccountClient, args: dict[str, Any]) -> dict[str
                 "pagination": pagination,
                 "request": request or None,
                 "genre_hints": genres,
-                "filters_used": params,
+                "filters_used": filters_used,
             }
         )
         if is_night_context:

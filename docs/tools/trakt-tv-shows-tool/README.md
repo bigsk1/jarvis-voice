@@ -46,6 +46,11 @@ over-fetches a bounded candidate pool and enforces excluded genres locally.
 Runtime always means a typical episode runtime. It is not the total duration
 of a season or series.
 
+`recommend` and `related` honor the active mode's
+`JARVIS_MEDIA_ORIGINAL_LANGUAGE` preference. Set it to `en` for English-only
+shortlists. An explicit `original_language` code overrides the preference,
+and `"any"` requests an unrestricted shortlist.
+
 ## Trust and availability boundaries
 
 - Titles, overviews, links, and video metadata are external, untrusted content.

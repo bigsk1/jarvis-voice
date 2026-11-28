@@ -26,6 +26,7 @@ from config_loader import (
     get_int,
     load_config,
 )
+from media_language import resolve_media_language
 from model_prompt_overrides import apply_prompt_override_sections, load_model_prompt_override
 
 if __package__:
@@ -1186,6 +1187,14 @@ Claim missing configuration or unsupported address formats only from current too
         if "flight_search" in enabled_tool_names:
             flight_status_policy = """LIVE FLIGHT STATUS:
 Use web search for a specific flight's live status. Include the airline, flight number, and today's date; prefer official airline or airport sources and verify with a live tracker. Do not use flight_search; it is only for future fares and itineraries. If web search is unavailable, do not guess."""
+        try:
+            media_language = resolve_media_language()
+        except ValueError:
+            media_language = None
+        media_language_policy = ""
+        if media_language:
+            media_language_policy = f"""MOVIE AND TV RECOMMENDATIONS
+Default to titles whose original language is {media_language}. Use available TMDB or Trakt recommendation and discovery tools and recommend from their filtered candidates. Give fewer picks if only a few qualify. For an explicit language request pass its two-letter code as original_language, or any when the user requests unrestricted languages. Apply the same preference in a direct answer. A named-title lookup can still retrieve the requested title in any language."""
 
         base_prompt = "\n\n".join(
             part.strip()
@@ -1193,6 +1202,7 @@ Use web search for a specific flight's live status. Include the airline, flight 
                 self._system_prompt_base,
                 recipient_lookup_policy,
                 flight_status_policy,
+                media_language_policy,
                 runtime_context,
                 location_block,
                 greeting_hint if include_personal_touch else "",

@@ -239,6 +239,55 @@ def test_tv_night_context_filters_watched_shows_and_preserves_show_semantics():
     assert payload["runtime_scope"] == "typical episode runtime"
 
 
+@pytest.mark.parametrize(
+    ("action", "media_key"),
+    [
+        ("movie_recommendations", "movie"),
+        ("show_recommendations", "show"),
+        ("movie_night_context", "movie"),
+        ("tv_night_context", "show"),
+    ],
+)
+def test_recommendation_language_filters_both_account_and_night_context(
+    monkeypatch, action, media_key
+):
+    monkeypatch.setenv("JARVIS_MEDIA_ORIGINAL_LANGUAGE", "en")
+    client = FakeClient([
+        {media_key: {"title": "Foreign pick", "language": "ja"}},
+        {media_key: {"title": "Unknown pick"}},
+        {media_key: {"title": "English account pick", "language": "en"}},
+    ])
+    result = execute_action(client, {
+        "action": action,
+        "ignore_watched": False,
+        "max_results": 1,
+        "public_candidates": [
+            {"title": "Unknown public pick"},
+            {"title": "English public pick", "language": "en"},
+        ],
+    })
+    assert [item["title"] for item in result["candidates"]] == ["English account pick"]
+    assert result["filters_used"]["original_language"] == "en"
+    assert client.calls[0][1]["limit"] == 3
+    assert "original_language" not in client.calls[0][1]
+    if action.endswith("_night_context"):
+        assert [item["title"] for item in result["eligible_candidates"]] == [
+            "English public pick",
+            "English account pick",
+        ]
+
+
+def test_personalized_movie_recommendations_can_override_default_language(monkeypatch):
+    monkeypatch.setenv("JARVIS_MEDIA_ORIGINAL_LANGUAGE", "en")
+    client = FakeClient([
+        {"title": "English pick", "language": "en"},
+        {"title": "French pick", "language": "fr"},
+    ])
+    result = execute_action(client, {"action": "movie_recommendations", "original_language": "fr"})
+    assert [item["title"] for item in result["candidates"]] == ["French pick"]
+    assert result["filters_used"]["original_language"] == "fr"
+
+
 def test_night_context_skips_watched_sync_when_filter_disabled():
     client = RoutedFakeClient(
         [

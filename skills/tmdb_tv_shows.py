@@ -13,6 +13,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lib"))
 from config_loader import load_config
+from media_language import matches_media_language
 from tmdb_movies import (
     ATTRIBUTION_NOTICE,
     TMDB_WEB_BASE_URL,
@@ -22,6 +23,7 @@ from tmdb_movies import (
     _image_url,
     _max_results,
     _name_list,
+    _resolve_tmdb_original_language,
     _safe_float,
     _safe_int,
     _year_from_date,
@@ -568,6 +570,11 @@ def execute_action(client: TMDBClient, args: dict[str, Any]) -> dict[str, Any]:
     year = _safe_int(args.get("year"))
     page = max(1, min(500, _safe_int(args.get("page")) or 1))
     max_results = _max_results(args.get("max_results"))
+    original_language = (
+        _resolve_tmdb_original_language(args.get("original_language"))
+        if action in {"discover", "recommendations", "similar", "details"}
+        else None
+    )
     configuration = client.configuration()
     genre_map = client.genre_map()
 
@@ -670,8 +677,8 @@ def execute_action(client: TMDBClient, args: dict[str, Any]) -> dict[str, Any]:
             params["first_air_date.lte"] = first_air_date_to
         if args.get("origin_country"):
             params["with_origin_country"] = str(args["origin_country"]).upper()
-        if args.get("original_language"):
-            params["with_original_language"] = str(args["original_language"]).lower()
+        if original_language:
+            params["with_original_language"] = original_language
         excluded_ids = _excluded_show_ids(args.get("exclude_show_ids"))
         payload = client.get("/discover/tv", params)
         raw_items = list(payload.get("results") or []) if isinstance(payload, dict) else []
@@ -694,7 +701,7 @@ def execute_action(client: TMDBClient, args: dict[str, Any]) -> dict[str, Any]:
                     genre_map=genre_map,
                     source="discover",
                 )
-                if not show:
+                if not show or not matches_media_language(show.get("original_language"), original_language):
                     continue
                 if show.get("tmdb_id") in excluded_ids:
                     excluded_result_count += 1
@@ -739,7 +746,7 @@ def execute_action(client: TMDBClient, args: dict[str, Any]) -> dict[str, Any]:
                 "days_ahead": days_ahead,
                 "excluded_show_ids_count": len(excluded_ids) if excluded_ids else None,
                 "origin_country": args.get("origin_country"),
-                "original_language": args.get("original_language"),
+                "original_language": original_language,
                 "sort_by": params["sort_by"],
                 "provider_filters_applied": True,
                 "all_returned_results_match": True,
@@ -833,17 +840,19 @@ def execute_action(client: TMDBClient, args: dict[str, Any]) -> dict[str, Any]:
         nested = bundle.get(nested_action) or {}
         results = [
             normalized
-            for item in (nested.get("results") or [])[:max_results]
+            for item in nested.get("results") or []
             if (normalized := normalize_show(
                 item,
                 configuration=configuration,
                 genre_map=genre_map,
                 source=nested_action,
-            ))
-        ]
+            )) and matches_media_language(normalized.get("original_language"), original_language)
+        ][:max_results]
         data[nested_action] = results
         if action == nested_action:
             data.update({"results_count": len(results), "results": results, "top_results": results[:5]})
+            if original_language:
+                data["filters_used"] = {"original_language": original_language}
 
     if action == "details":
         show["content_rating"] = _content_rating(bundle.get("content_ratings") or {}, region)

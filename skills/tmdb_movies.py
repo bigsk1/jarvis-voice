@@ -18,6 +18,7 @@ import requests
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lib"))
 from config_loader import load_config
 from http_client import http_request
+from media_language import matches_media_language, resolve_media_language
 
 API_BASE_URL = "https://api.themoviedb.org/3"
 TMDB_WEB_BASE_URL = "https://www.themoviedb.org"
@@ -140,6 +141,13 @@ class TMDBAPIError(RuntimeError):
         self.status_code = status_code
         self.retry_after = retry_after
         self.endpoint = endpoint
+
+
+def _resolve_tmdb_original_language(override: str | None) -> str | None:
+    try:
+        return resolve_media_language(override)
+    except ValueError as exc:
+        raise TMDBAPIError(str(exc)) from exc
 
 
 class TMDBClient:
@@ -803,6 +811,11 @@ def execute_action(client: TMDBClient, args: dict[str, Any]) -> dict[str, Any]:
     year = _safe_int(args.get("year"))
     page = max(1, min(500, _safe_int(args.get("page")) or 1))
     max_results = _max_results(args.get("max_results"))
+    original_language = (
+        _resolve_tmdb_original_language(args.get("original_language"))
+        if action in {"discover", "recommendations", "similar", "details"}
+        else None
+    )
     configuration = client.configuration()
     genre_map = client.genre_map()
 
@@ -857,6 +870,8 @@ def execute_action(client: TMDBClient, args: dict[str, Any]) -> dict[str, Any]:
         }
         if params["sort_by"] not in ALLOWED_SORTS:
             raise TMDBAPIError("Unsupported TMDB discover sort_by value.")
+        if original_language:
+            params["with_original_language"] = original_language
         if year:
             params["primary_release_year"] = year
         inferred_genres, inferred_excluded_genres = _request_genres(request, genre_map)
@@ -937,7 +952,7 @@ def execute_action(client: TMDBClient, args: dict[str, Any]) -> dict[str, Any]:
                     genre_map=genre_map,
                     source="discover",
                 )
-                if not movie:
+                if not movie or not matches_media_language(movie.get("original_language"), original_language):
                     continue
                 if movie.get("tmdb_id") in excluded_ids:
                     excluded_result_count += 1
@@ -970,6 +985,7 @@ def execute_action(client: TMDBClient, args: dict[str, Any]) -> dict[str, Any]:
                 "minimum_rating": min_rating,
                 "minimum_votes": _safe_int(args.get("min_votes")),
                 "year": year,
+                "original_language": original_language,
                 "release_date_from": release_date_from,
                 "release_date_to": release_date_to,
                 "days_ahead": days_ahead,
@@ -1072,17 +1088,19 @@ def execute_action(client: TMDBClient, args: dict[str, Any]) -> dict[str, Any]:
         nested = bundle.get(nested_action) or {}
         results = [
             normalized
-            for item in (nested.get("results") or [])[:max_results]
+            for item in nested.get("results") or []
             if (normalized := normalize_movie(
                 item,
                 configuration=configuration,
                 genre_map=genre_map,
                 source=nested_action,
-            ))
-        ]
+            )) and matches_media_language(normalized.get("original_language"), original_language)
+        ][:max_results]
         data[nested_action] = results
         if action == nested_action:
             data.update({"results_count": len(results), "results": results, "top_results": results[:5]})
+            if original_language:
+                data["filters_used"] = {"original_language": original_language}
 
     if action == "details":
         movie["certification"] = _certification(bundle.get("release_dates") or {}, region)

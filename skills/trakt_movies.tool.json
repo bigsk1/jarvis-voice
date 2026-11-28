@@ -87,6 +87,11 @@
         "maxLength": 30,
         "description": "Optional Trakt rating percentage range, for example 70-100."
       },
+      "original_language": {
+        "type": "string",
+        "pattern": "^(?:[a-z]{2}|any)$",
+        "description": "Original production language for recommend and related. Omit to use the configured recommendation default. Pass a two-letter code for an explicitly requested language, or any for an explicitly unrestricted request."
+      },
       "period": {
         "type": "string",
         "enum": ["daily", "weekly", "monthly"],

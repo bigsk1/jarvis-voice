@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import requests
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -171,6 +172,34 @@ def test_recommend_applies_episode_runtime_locally():
     assert [show["title"] for show in data["results"]] == ["Short Episodes"]
     assert data["filters_used"]["runtimes"] == "1-60"
     assert all("runtimes" not in params for _, params in calls)
+
+
+@pytest.mark.parametrize("action", ["recommend", "related"])
+def test_default_original_language_filters_tv_recommendations(monkeypatch, action):
+    monkeypatch.setenv("JARVIS_MEDIA_ORIGINAL_LANGUAGE", "en")
+    client = TraktClient("test-client-id")
+    anchor = dict(_show("Named Series", 90), language="ko")
+    rows = [
+        dict(_show("Korean Series", 91, rating=9.0), language="ko", available_translations=["en"]),
+        _show("Unknown Series", 92, rating=8.5),
+        dict(_show("English Series", 93), language="en"),
+    ]
+
+    def fake_get(path, params=None):
+        if path == "/shows/named-series-2024":
+            return anchor
+        return rows
+
+    monkeypatch.setattr(client, "get", fake_get)
+    result = execute_action(client, {
+        "action": action,
+        "show_id": "named-series-2024",
+        "max_results": 3,
+        "include_videos": False,
+    })
+
+    assert [item["title"] for item in result["results"]] == ["English Series"]
+    assert result["filters_used"]["original_language"] == "en"
 
 
 def test_inference_treats_no_anime_as_exclusion_not_positive_animation():

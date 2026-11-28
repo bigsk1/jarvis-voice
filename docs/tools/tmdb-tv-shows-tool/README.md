@@ -20,6 +20,11 @@ absent, the tool uses the v3 API key query parameter. The same credential can
 enable both `tmdb_movies` and `tmdb_tv_shows`; no TMDB user OAuth session or
 account history is used.
 
+`JARVIS_MEDIA_ORIGINAL_LANGUAGE=en` applies the same original-English default
+to TV discovery, recommendations, and Upcoming TV Radar. A request can pass its
+own `original_language` code, or `any` for all languages. The response language
+and exact-title lookups have separate controls.
+
 ## Tool RAG boundary
 
 The two TV tools remain independently useful:

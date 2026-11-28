@@ -24,6 +24,13 @@ used.
 Tracked env examples contain empty placeholders only. Real credentials belong
 in ignored `config/cloud.env` or `config/local.env` files.
 
+Set `JARVIS_MEDIA_ORIGINAL_LANGUAGE=en` in a mode's env file for
+original-English recommendations across TMDB, Trakt, and the scheduled movie
+and TV radars. TMDB uses the setting for discovery and related-title
+recommendations. An explicit `original_language` overrides it, such as `ko`
+for Korean or `any` for all languages. A title search or details lookup can
+still retrieve a specific movie in any language.
+
 ## Tool RAG boundary
 
 Both `tmdb_movies` and `trakt_movies` work independently. Their descriptions
@@ -49,7 +56,7 @@ use that provider alone, and a workflow may make either tool optional.
 | `videos` | Return bounded public YouTube/Vimeo video metadata, prioritizing official trailers |
 | `recommendations`, `similar` | Resolve one movie and return TMDB's corresponding movie list |
 | `trending`, `popular`, `now_playing`, `upcoming` | Return bounded public TMDB movie lists |
-| `discover` | Filter by genre names, year/date, runtime, vote average/count, and supported TMDB ordering |
+| `discover` | Filter by original language, genre names, year/date, runtime, vote average/count, and supported TMDB ordering |
 
 `details`, `images`, `credits`, `videos`, `recommendations`, and `similar`
 accept either an exact `movie_id` or a `query`. Exact IDs avoid an extra title

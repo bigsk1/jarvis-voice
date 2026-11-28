@@ -60,6 +60,11 @@
         "pattern": "^[a-z]{2}-[A-Z]{2}$",
         "description": "TMDB response language such as en-US. Default en-US."
       },
+      "original_language": {
+        "type": "string",
+        "pattern": "^(?:[a-z]{2}|any)$",
+        "description": "Original production language for discovery, recommendations and similar titles. Omit to use the configured recommendation default. Pass a two-letter code for an explicitly requested language, or any for an explicitly unrestricted request."
+      },
       "region": {
         "type": "string",
         "pattern": "^[A-Z]{2}$",

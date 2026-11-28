@@ -42,6 +42,13 @@ change routing for other native or MCP tools.
 Runtime, year, and rating constraints are enforced locally after retrieval;
 only the stable genre filter is sent to current list endpoints.
 
+`recommend` and `related` also honor the active mode's
+`JARVIS_MEDIA_ORIGINAL_LANGUAGE` preference. Set it to `en` for English-only
+shortlists. An explicit `original_language` code overrides the preference,
+and `"any"` requests an unrestricted shortlist. Jarvis checks each candidate's
+Trakt language before ranking and skips candidates with unknown language
+when a filter is active.
+
 ## Trust and availability boundaries
 
 - Trakt titles, overviews, links, and video metadata are external, untrusted

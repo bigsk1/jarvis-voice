@@ -61,6 +61,11 @@ reports more than the bounded page limit, the optional account step fails
 closed instead of claiming a partial watched filter, and the workflow continues
 with its public-only fallback.
 
+Recommendation and Night context actions honor the active mode's
+`JARVIS_MEDIA_ORIGINAL_LANGUAGE` preference for both account and public
+candidates. Pass an explicit `original_language` code or `"any"` to override
+it on one request.
+
 ## Public access, OAuth, and VIP
 
 These are separate capability layers:

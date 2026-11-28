@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import requests
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -256,6 +257,57 @@ def test_recommend_applies_runtime_locally_without_sending_unstable_list_filter(
     assert data["filters_used"]["runtimes"] == "1-120"
     assert all("runtimes" not in params for _, params in calls)
     assert all(params.get("genres") == "science-fiction" for _, params in calls)
+
+
+@pytest.mark.parametrize("action", ["recommend", "related"])
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [(None, ["English Pick"]), ("ja", ["Japanese Pick"]), ("any", ["Japanese Pick", "English Pick", "Unknown Pick"])],
+)
+def test_recommendation_language_filters_candidates_and_accepts_explicit_override(
+    monkeypatch, action, override, expected
+):
+    monkeypatch.setenv("JARVIS_MEDIA_ORIGINAL_LANGUAGE", "en")
+    client = TraktClient("test-client-id")
+    anchor = dict(_movie("Named Reference", 90), language="ja")
+    rows = [
+        dict(_movie("Japanese Pick", 91, rating=9.0), language="ja", available_translations=["en"]),
+        dict(_movie("English Pick", 92, rating=8.0), language="en"),
+        _movie("Unknown Pick", 93, rating=7.0),
+    ]
+
+    def fake_get(path, params=None):
+        if path in {"/search/movie", "/movies/named-reference-2024"}:
+            return [anchor] if path == "/search/movie" else anchor
+        assert "original_language" not in params
+        return rows
+
+    monkeypatch.setattr(client, "get", fake_get)
+    args = {"action": action, "max_results": 3, "include_videos": False}
+    if action == "recommend":
+        args["reference_titles"] = ["Named Reference"]
+    else:
+        args["movie_id"] = "named-reference-2024"
+    if override:
+        args["original_language"] = override
+    result = execute_action(client, args)
+
+    assert [item["title"] for item in result["results"]] == expected
+    assert result.get("filters_used", {}).get("original_language") == (
+        None if override == "any" else override or "en"
+    )
+    reference = (result["resolved_references"][0] if action == "recommend" else result["resolved_movie"])
+    assert reference["language"] == "ja"
+
+
+def test_default_language_does_not_hide_named_movie_search(monkeypatch):
+    monkeypatch.setenv("JARVIS_MEDIA_ORIGINAL_LANGUAGE", "en")
+    client = TraktClient("test-client-id")
+    movie = dict(_movie("Named Film", 94), language="ko")
+    monkeypatch.setattr(client, "get", lambda path, params: [movie])
+    result = execute_action(client, {"action": "search", "query": "Named Film"})
+
+    assert result["results"][0]["language"] == "ko"
 
 
 def test_streaming_action_overfetches_before_applying_local_runtime_filter():

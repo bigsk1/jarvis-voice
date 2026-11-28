@@ -19,6 +19,7 @@ import requests
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "lib"))
 from config_loader import load_config
 from http_client import http_request
+from media_language import matches_media_language, resolve_media_language
 
 API_BASE_URL = "https://api.trakt.tv"
 USER_AGENT = "JarvisVoice/TraktMovies-1.0"
@@ -477,6 +478,8 @@ def _filter_params(
     input_data: dict[str, Any],
     inferred_genres: list[str] | None = None,
     inferred_excluded_genres: list[str] | None = None,
+    *,
+    filter_language: bool = False,
 ) -> dict[str, Any]:
     params: dict[str, Any] = {}
     genres = _normalize_genres(input_data.get("genres")) or list(inferred_genres or [])
@@ -493,7 +496,20 @@ def _filter_params(
         value = _bounded_text(input_data.get(field))
         if value:
             params[field] = value
+    if filter_language:
+        _apply_recommendation_language(input_data, params)
     return params
+
+
+def _apply_recommendation_language(
+    input_data: dict[str, Any], filters: dict[str, Any]
+) -> None:
+    try:
+        language = resolve_media_language(input_data.get("original_language"))
+    except ValueError as exc:
+        raise TraktAPIError(str(exc)) from exc
+    if language:
+        filters["original_language"] = language
 
 
 def _provider_filter_params(filters: dict[str, Any]) -> dict[str, Any]:
@@ -503,7 +519,7 @@ def _provider_filter_params(filters: dict[str, Any]) -> dict[str, Any]:
 
 def _request_limit_for_filters(max_results: int, filters: dict[str, Any]) -> int:
     """Over-fetch a bounded pool when filters must be enforced locally."""
-    if any(filters.get(field) for field in ("years", "runtimes", "ratings", "exclude_genres")):
+    if any(filters.get(field) for field in ("years", "runtimes", "ratings", "exclude_genres", "original_language")):
         return min(20, max_results * 3)
     return max_results
 
@@ -523,6 +539,8 @@ def _range_contains(value: float | int | None, range_text: Any, *, scale: float 
 
 
 def _movie_matches_filters(movie: dict[str, Any], filters: dict[str, Any]) -> bool:
+    if not matches_media_language(movie.get("language"), filters.get("original_language")):
+        return False
     genres = {str(value).lower() for value in movie.get("genres") or []}
     requested_genres = {
         value.strip().lower()
@@ -718,7 +736,9 @@ def _recommend(client: TraktClient, input_data: dict[str, Any]) -> dict[str, Any
 
     inferred_excluded_genres = _infer_excluded_genres(request)
     genre_hints = _normalize_genres(input_data.get("genres")) or _infer_genres(request)
-    filters = _filter_params(input_data, genre_hints, inferred_excluded_genres)
+    filters = _filter_params(
+        input_data, genre_hints, inferred_excluded_genres, filter_language=True
+    )
     excluded_genres = {
         value.strip()
         for value in str(filters.get("exclude_genres") or "").split(",")
@@ -934,6 +954,7 @@ def execute_action(client: TraktClient, input_data: dict[str, Any]) -> dict[str,
         return _standard_list_payload(action, query, results, client)
 
     if action in {"details", "related", "videos"}:
+        filters = _filter_params(input_data, filter_language=True) if action == "related" else {}
         identifier, resolved_movie = _resolve_movie_for_action(client, movie_id or None, query or None)
         if action == "details":
             movie = resolved_movie or {}
@@ -951,7 +972,6 @@ def execute_action(client: TraktClient, input_data: dict[str, Any]) -> dict[str,
                 "source": "Trakt API",
             }
         if action == "related":
-            filters = _filter_params(input_data)
             rows = client.get(
                 f"/movies/{quote(identifier, safe='')}/related",
                 {
@@ -965,6 +985,8 @@ def execute_action(client: TraktClient, input_data: dict[str, Any]) -> dict[str,
             results = results[:max_results]
             payload = _standard_list_payload(action, query or identifier, results, client)
             payload["resolved_movie"] = resolved_movie
+            if original_language := filters.get("original_language"):
+                payload["filters_used"] = {"original_language": original_language}
             return payload
         rows = client.get(f"/movies/{quote(identifier, safe='')}/videos")
         title = resolved_movie.get("title") if resolved_movie else query or identifier

@@ -174,8 +174,8 @@
       },
       "original_language": {
         "type": "string",
-        "pattern": "^[a-z]{2}$",
-        "description": "Optional two-letter original-language filter for discover."
+        "pattern": "^(?:[a-z]{2}|any)$",
+        "description": "Original production language for discovery, recommendations and similar titles. Omit to use the configured recommendation default. Pass a two-letter code for an explicitly requested language, or any for an explicitly unrestricted request."
       },
       "sort_by": {
         "type": "string",
