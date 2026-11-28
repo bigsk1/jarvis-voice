@@ -16,7 +16,7 @@
       "default": ""
     },
     "forecast_days": 3,
-    "cold_threshold_f": 36,
+    "cold_threshold_f": 32,
     "freeze_threshold_f": 32,
     "heat_threshold_f": 95,
     "wind_threshold_mph": 25,
