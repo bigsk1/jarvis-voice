@@ -1,0 +1,414 @@
+import asyncio
+import io
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import wave
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from services import satellite_bridge
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT / "lib"))
+
+import satellite_launcher  # noqa: E402
+
+CHAT = "/v1/chat/completions"
+HEADERS = {"Authorization": "Bearer satellite-test-key"}
+FIRST_TURN = {"messages": [{"role": "user", "content": "What time is it?"}]}
+CONFIG = satellite_bridge.SatelliteConfig(mode="local", key="satellite-test-key", allowed_ips=frozenset({"192.0.2.7"}))
+MIC = {"rate": 16000, "width": 2, "channels": 1}
+
+
+@pytest.fixture
+def chat(monkeypatch):
+    turns = []
+
+    def ask(query, mode):
+        turns.append((query, mode))
+        return satellite_bridge.TurnReply("A spoken reply")
+
+    monkeypatch.setattr(satellite_bridge, "ask_jarvis", ask)
+    with TestClient(satellite_bridge.create_app(CONFIG), client=("192.0.2.7", 50000)) as client:
+        yield client, turns
+
+
+def test_chat_turn_sends_only_the_latest_request_in_the_service_mode(chat):
+    client, turns = chat
+    result = client.post(CHAT, headers=HEADERS, json={
+        "model": "jarvis",
+        "tools": [{"type": "function", "function": {"name": "start_timer"}}],
+        "messages": [
+            {"role": "system", "content": "p" * 8000},
+            {"role": "user", "content": "Earlier question"},
+            {"role": "assistant", "content": "a" * 8000, "tool_calls": [{"id": "call-1"}]},
+            {"role": "tool", "content": "Device tool output"},
+            {"role": "user", "content": " Follow up "},
+        ],
+    })
+
+    assert result.status_code == 200
+    assert result.json()["choices"][0]["message"] == {"role": "assistant", "content": "A spoken reply"}
+    assert turns == [("Follow up", "local")]
+
+
+def test_chat_still_limits_the_current_user_message(chat):
+    client, turns = chat
+    assert client.post(CHAT, headers=HEADERS, json={"messages": [
+        {"role": "user", "content": "x" * 6001},
+    ]}).status_code == 400
+    assert turns == []
+
+
+@pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer wrong"}])
+def test_chat_rejects_a_missing_or_wrong_key_before_running_a_turn(chat, headers):
+    client, turns = chat
+    assert client.post(CHAT, headers=headers, json=FIRST_TURN).status_code == 401
+    assert turns == []
+
+
+def test_chat_rejects_an_address_that_is_not_a_configured_satellite(monkeypatch):
+    monkeypatch.setattr(satellite_bridge, "ask_jarvis", lambda query, mode: pytest.fail("turn ran"))
+    with TestClient(satellite_bridge.create_app(CONFIG), client=("192.0.2.8", 50000)) as client:
+        assert client.post(CHAT, headers=HEADERS, json=FIRST_TURN).status_code == 403
+
+
+def test_chat_limits_body_size_before_running_a_turn(chat):
+    client, turns = chat
+    oversized = b"x" * (satellite_bridge.MAX_REQUEST_BYTES + 1)
+    assert client.post(CHAT, headers=HEADERS, content=oversized).status_code == 413
+    assert turns == []
+
+
+def test_chat_logs_only_request_metadata(chat, caplog):
+    client, _ = chat
+    logger = satellite_bridge.REQUEST_LOG.name
+    with caplog.at_level("INFO", logger=logger):
+        result = client.post(CHAT, headers=HEADERS, params={"private": "query-marker"}, json=FIRST_TURN)
+        denied = client.post(CHAT, headers={"Authorization": "Bearer rejected-key"}, json=FIRST_TURN)
+
+    assert (result.status_code, denied.status_code) == (200, 401)
+    events = [json.loads(record.message) for record in caplog.records if record.name == logger]
+    assert [(event["status"], event["outcome"]) for event in events] == [(200, "ok"), (401, "rejected")]
+    for event in events:
+        assert event.pop("timestamp").endswith("+00:00")
+        assert event.pop("duration_ms") >= 0
+        assert event.pop("status") in {200, 401}
+        assert event.pop("outcome") in {"ok", "rejected"}
+        assert event == {
+            "mode": "local", "operation": "chat", "source_ip": "192.0.2.7", "source_port": 50000,
+            "destination_ip": "testserver", "destination_port": 80,
+        }
+    for private in (CONFIG.key, "rejected-key", "query-marker", "What time is it?", "A spoken reply"):
+        assert private not in caplog.text
+
+
+def test_chat_failure_keeps_exception_details_out_of_logs_and_response(chat, monkeypatch, caplog):
+    client, _ = chat
+
+    def fail(query, mode):
+        raise RuntimeError(query)
+
+    monkeypatch.setattr(satellite_bridge, "ask_jarvis", fail)
+    with caplog.at_level("INFO", logger=satellite_bridge.REQUEST_LOG.name):
+        result = client.post(CHAT, headers=HEADERS, json=FIRST_TURN)
+
+    assert result.status_code == 500
+    assert result.json() == {"detail": "Satellite chat failed"}
+    assert '"outcome":"error"' in caplog.text
+    assert "What time is it?" not in caplog.text
+
+
+class _FakeTurn:
+    def __init__(self):
+        self.stdout = io.BytesIO()
+        self.killed = False
+
+    def poll(self):
+        return 0
+
+    def kill(self):
+        self.killed = True
+
+
+def test_voice_turn_runs_the_wake_path_without_spoken_progress(monkeypatch):
+    launched = {}
+
+    def popen(command, **options):
+        launched.update(command=command, **options)
+        return _FakeTurn()
+
+    settings = {"JARVIS_WAKE_RESPONSE_STYLE": "casual", "JARVIS_WAKE_QA_WORD_LIMIT": "40"}
+    monkeypatch.setattr(satellite_bridge.subprocess, "Popen", popen)
+    monkeypatch.setattr(satellite_bridge, "get_config_value", lambda key, default=None: settings.get(key, default))
+    monkeypatch.setattr(satellite_bridge, "_read_turn_reply", lambda *_: b'{"ok":true,"speech":" It is noon. "}')
+
+    assert satellite_bridge.ask_jarvis("What time is it?", "cloud") == satellite_bridge.TurnReply("It is noon.")
+    assert launched["command"][1:] == [
+        str(PROJECT_ROOT / "orchestrator" / "orchestrator_v2.py"), "cloud", "What time is it?",
+        "--json", "--request-source", "voice", "--reply-before-cleanup",
+    ]
+    assert launched["start_new_session"] is True
+    assert launched["env"]["JARVIS_OVERRIDE_JARVIS_RESPONSE_STYLE"] == "casual"
+    assert launched["env"]["JARVIS_OVERRIDE_JARVIS_QA_WORD_LIMIT"] == "40"
+    assert "JARVIS_OVERRIDE_JARVIS_MULTI_TURN_WORD_LIMIT" not in launched["env"]
+
+
+@pytest.mark.parametrize(("output", "outcome"), [
+    (b"not json", "invalid_reply"),
+    (b'{"ok":false,"error":"private detail"}', "worker_error"),
+    (b'{"ok":false,"completion":"unknown","speech":"private exception detail"}', "worker_error"),
+    (b"", "worker_error"),
+    (None, "timeout"),
+])
+def test_unconfirmed_turn_gets_a_safe_reply_and_is_not_stopped_or_retried(monkeypatch, output, outcome):
+    launches = []
+    turn = _FakeTurn()
+
+    def read_reply(*_):
+        if output is None:
+            raise TimeoutError
+        return output
+
+    monkeypatch.setattr(satellite_bridge.subprocess, "Popen", lambda *a, **k: launches.append(a) or turn)
+    monkeypatch.setattr(satellite_bridge, "_read_turn_reply", read_reply)
+
+    reply = satellite_bridge.ask_jarvis("Set a reminder", "cloud")
+    assert reply == satellite_bridge.TurnReply(satellite_bridge.UNCONFIRMED_REPLY, outcome)
+    assert len(launches) == 1
+    assert turn.killed is False
+
+
+def test_satellite_receives_cli_reply_while_child_finishes_cleanup(tmp_path, monkeypatch):
+    release = tmp_path / "release"
+    cleanup_started = tmp_path / "cleanup-started"
+    script = """
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, 'lib')
+from jarvis_cli import main
+
+release, started = map(Path, sys.argv[1:3])
+
+class Orchestrator:
+    def __init__(self, mode):
+        self.registry = self
+
+    def process(self, *args, **kwargs):
+        return {'ok': True, 'speech': 'Ready now'}
+
+    def cleanup(self):
+        started.touch()
+        print('cleanup diagnostics')
+        os.write(1, b'native cleanup diagnostics\\n')
+        for _ in range(500):
+            if release.exists():
+                return
+            time.sleep(0.01)
+        raise SystemExit(2)
+
+raise SystemExit(main(sys.argv[3:], legacy=True, orchestrator_factory=Orchestrator,
+                      load_config_fn=lambda mode: None))
+"""
+    processes = []
+    popen = subprocess.Popen
+
+    def launch(command, **options):
+        child = popen([sys.executable, "-c", script, str(release), str(cleanup_started), *command[2:]],
+                      cwd=PROJECT_ROOT, **options)
+        processes.append(child)
+        return child
+
+    monkeypatch.setattr(satellite_bridge.subprocess, "Popen", launch)
+    monkeypatch.setattr(satellite_bridge, "CHAT_REPLY_SECONDS", 3)
+    monkeypatch.setenv("FEEDBACK_RANDOM_ENABLED", "false")
+    try:
+        assert satellite_bridge.ask_jarvis("test turn", "local") == satellite_bridge.TurnReply("Ready now")
+        assert processes[0].poll() is None
+    finally:
+        release.touch()
+        for child in processes:
+            assert child.wait(timeout=5) == 0
+    assert cleanup_started.exists()
+
+
+def test_satellite_does_not_announce_ready_if_chat_port_is_taken(capsys):
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen()
+        config = replace(CONFIG, chat_port=occupied.getsockname()[1], speech_port=0)
+        with pytest.raises(SystemExit, match="1"):
+            asyncio.run(satellite_bridge.serve(config))
+    assert "Satellite ready" not in capsys.readouterr().out
+
+
+async def _speech_session(config, events):
+    """Send events to a real speech server socket and collect every reply."""
+    server = await asyncio.start_server(
+        lambda reader, writer: satellite_bridge.handle_speech_client(reader, writer, config),
+        "127.0.0.1", 0, limit=satellite_bridge.MAX_EVENT_HEADER_BYTES,
+    )
+    replies = []
+    async with server:
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
+        try:
+            for event_type, data, payload in events:
+                await satellite_bridge.write_event(writer, event_type, data, payload)
+            writer.write_eof()
+            while (event := await asyncio.wait_for(satellite_bridge.read_event(reader), 5)) is not None:
+                replies.append(event)
+        except ConnectionError:
+            pass  # A refused satellite is disconnected without a reply.
+        writer.close()
+    return replies
+
+
+def test_speech_to_text_transcribes_the_streamed_utterance(monkeypatch):
+    heard = {}
+
+    def transcribe(wav_path, mode):
+        with wave.open(wav_path, "rb") as wav:
+            heard.update(mode=mode, rate=wav.getframerate(), channels=wav.getnchannels(), frames=wav.getnframes())
+        return "turn on the lights"
+
+    monkeypatch.setattr(satellite_bridge, "transcribe_wav", transcribe)
+    half_second = b"\x01\x00" * 8000
+    replies = asyncio.run(_speech_session(CONFIG, [
+        ("transcribe", {"language": "en"}, b""),
+        ("audio-start", MIC, b""),
+        ("audio-chunk", MIC, half_second),
+        ("audio-chunk", MIC, half_second),
+        ("audio-stop", None, b""),
+    ]))
+
+    assert replies == [("transcript", {"text": "turn on the lights"}, b"")]
+    assert heard == {"mode": "local", "rate": 16000, "channels": 1, "frames": 16000}
+
+
+def test_speech_to_text_skips_the_provider_for_a_blip_and_reports_failures(monkeypatch):
+    monkeypatch.setattr(satellite_bridge, "transcribe_wav", lambda path, mode: pytest.fail("provider called"))
+    blip = [("audio-start", MIC, b""), ("audio-chunk", MIC, b"\x01\x00" * 800), ("audio-stop", None, b"")]
+    assert asyncio.run(_speech_session(CONFIG, blip)) == [("transcript", {"text": ""}, b"")]
+
+    def fail(path, mode):
+        raise RuntimeError("private detail")
+
+    monkeypatch.setattr(satellite_bridge, "transcribe_wav", fail)
+    spoken = [("audio-start", MIC, b""), ("audio-chunk", MIC, b"\x01\x00" * 16000), ("audio-stop", None, b"")]
+    assert asyncio.run(_speech_session(CONFIG, spoken)) == [("error", {"text": "Speech to text failed"}, b"")]
+
+
+def test_text_to_speech_streams_sixteen_bit_mono_audio(monkeypatch):
+    pcm = bytes(range(256)) * 80
+    monkeypatch.setattr(satellite_bridge, "synthesize_pcm", lambda text, mode: pcm if text == "Hello there" else b"")
+    replies = asyncio.run(_speech_session(CONFIG, [("synthesize", {"text": "Hello there", "voice": {"name": "jarvis"}}, b"")]))
+
+    speech_format = {"rate": satellite_bridge.SPEECH_RATE, "width": 2, "channels": 1}
+    assert replies[0] == ("audio-start", speech_format, b"")
+    assert replies[-1] == ("audio-stop", {}, b"")
+    assert all(event_type == "audio-chunk" and data == speech_format for event_type, data, _ in replies[1:-1])
+    assert b"".join(payload for _, _, payload in replies[1:-1]) == pcm
+
+
+def test_speech_timeout_does_not_log_spoken_text(monkeypatch, caplog, capsys):
+    def timeout(text, mode):
+        raise subprocess.TimeoutExpired(["say-local.sh", text], timeout=5)
+
+    monkeypatch.setattr(satellite_bridge, "synthesize_pcm", timeout)
+    logger = satellite_bridge.REQUEST_LOG.name
+    with caplog.at_level("INFO", logger=logger):
+        replies = asyncio.run(_speech_session(CONFIG, [("synthesize", {"text": "private speech"}, b"")]))
+
+    assert replies == [("error", {"text": "Text to speech failed"}, b"")]
+    (event,) = (json.loads(record.message) for record in caplog.records if record.name == logger)
+    assert (event["operation"], event["outcome"], event["source_ip"]) == ("tts", "timeout", "127.0.0.1")
+    assert event["source_port"] > 0 and event["destination_port"] > 0
+    assert "private speech" not in caplog.text + capsys.readouterr().err
+
+
+def test_describe_lists_one_installed_english_voice():
+    (event_type, info, _), = asyncio.run(_speech_session(CONFIG, [("describe", None, b"")]))
+    assert event_type == "info"
+    assert [voice["name"] for voice in info["tts"][0]["voices"] if voice["installed"]] == ["jarvis"]
+    assert info["tts"][0]["voices"][0]["languages"] == ["en"]
+    assert info["asr"][0]["models"][0]["installed"] is True
+
+
+def test_speech_server_closes_on_an_address_that_is_not_allowed(monkeypatch):
+    monkeypatch.setattr(satellite_bridge, "synthesize_pcm", lambda text, mode: pytest.fail("provider called"))
+    nobody = satellite_bridge.SatelliteConfig(mode="local", key="k")
+    monkeypatch.setattr(satellite_bridge.SatelliteConfig, "allows", lambda self, peer: False)
+    assert asyncio.run(_speech_session(nobody, [("synthesize", {"text": "Hello"}, b"")])) == []
+
+
+def test_only_this_host_and_listed_satellites_are_allowed():
+    assert CONFIG.allows("192.0.2.7") and CONFIG.allows("127.0.0.1") and CONFIG.allows("::ffff:192.0.2.7")
+    assert not CONFIG.allows("192.0.2.8") and not CONFIG.allows("") and not CONFIG.allows(None)
+
+
+@pytest.mark.parametrize("entrypoint", ["say.sh", "say-local.sh"])
+def test_say_scripts_hand_over_the_file_without_playing_it(tmp_path, entrypoint):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_lib = tmp_path / "lib"
+    fake_lib.mkdir()
+    for name in (entrypoint, "tts-common.sh"):
+        shutil.copy(PROJECT_ROOT / "bin" / name, fake_bin)
+    (fake_lib / "config_loader.sh").write_text('''load_config() {
+    AUDIO_DIR="$TEST_AUDIO_DIR"
+    TTS_PROVIDER_OVERRIDE=qwen3-tts
+    RATE=22050
+    OUT_DEV=default
+}
+''')
+    for name, body in {
+        "aplay": 'touch "$PLAYED"',
+        "curl": 'while [ "$1" != -o ]; do shift; done\nprintf speech > "$2"\nprintf 200',
+        "ffmpeg": 'printf speech > "${@: -1}"',
+        "jq": "printf '{}'",
+        "sox": 'cp "$1" "$4"',
+    }.items():
+        script = fake_bin / name
+        script.write_text(f"#!/bin/bash\nset -eu\n{body}\n")
+        script.chmod(0o755)
+
+    audio_dir = tmp_path / "audio"
+    output = tmp_path / "satellite.wav"
+    environment = {
+        "PATH": f"{fake_bin}:{os.environ['PATH']}", "PLAYED": str(tmp_path / "played"),
+        "TEST_AUDIO_DIR": str(audio_dir), "JARVIS_TTS_OUTPUT_FILE": str(output),
+        "TTS_PLAYBACK_LOCK_FILE": str(tmp_path / "tts.lock"),
+    }
+    command = ["bash", str(fake_bin / entrypoint), "Test speech"]
+    result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=5)
+
+    assert result.returncode == 0, result.stderr
+    assert output.read_bytes() == b"speech" and not list(audio_dir.rglob("*.wav"))
+    assert not (tmp_path / "played").exists()
+
+    del environment["JARVIS_TTS_OUTPUT_FILE"]
+    assert subprocess.run(command, env=environment, capture_output=True, timeout=5).returncode == 0
+    assert (tmp_path / "played").exists() and list(audio_dir.rglob("*.wav"))
+
+
+def test_wake_listener_starts_a_satellite_only_when_enabled(monkeypatch):
+    launches = []
+    process = _FakeTurn()
+    monkeypatch.setattr(process, "wait", lambda: 0, raising=False)
+    monkeypatch.setattr(satellite_launcher.subprocess, "Popen", lambda command, **options: launches.append(command) or process)
+    monkeypatch.setattr(satellite_launcher, "get_bool", lambda key, default=False: default)
+    assert satellite_launcher.start_satellite("cloud") is None and launches == []
+
+    monkeypatch.setattr(satellite_launcher, "get_bool", lambda key, default=False: key == "JARVIS_SATELLITE_ENABLED")
+    assert satellite_launcher.start_satellite("local") is process
+    assert launches[0][1:] == ["-m", "services.satellite_bridge", "--mode", "local", "--parent-pid", str(os.getpid())]

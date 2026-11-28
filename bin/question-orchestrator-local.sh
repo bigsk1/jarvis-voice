@@ -118,7 +118,13 @@ echo "$TRANSCRIPT" > "$TRANSCRIPT_FILE"
 # Process through orchestrator
 echo "🧠 Processing with orchestrator..."
 configure_wake_response_style
-ORCH_RESULT=$(python3 "$ORCHESTRATOR" local "$TRANSCRIPT" --json --voice-progress --request-source voice 2>/dev/null) || true
+# Read the completed JSON answer as soon as it is flushed. Wait for cleanup on exit.
+exec {ORCH_REPLY_FD}< <(exec python3 "$ORCHESTRATOR" local "$TRANSCRIPT" \
+    --json --voice-progress --request-source voice --reply-before-cleanup 2>/dev/null)
+ORCH_PID=$!
+trap 'wait "$ORCH_PID" || true' EXIT
+IFS= read -r ORCH_RESULT <&"$ORCH_REPLY_FD" || true
+exec {ORCH_REPLY_FD}<&-
 
 # A failed request still has a JSON speech result that should be spoken.
 if [ -z "$ORCH_RESULT" ] || ! echo "$ORCH_RESULT" | jq -e . >/dev/null 2>&1; then

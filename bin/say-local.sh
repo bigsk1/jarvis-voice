@@ -117,5 +117,5 @@ jarvis_tts_require_audio_file "$OUTFILE"
 sox "$OUTFILE" -t wav "$OUTFILE.pad.wav" pad 0.2
 mv "$OUTFILE.pad.wav" "$OUTFILE"
 
-jarvis_tts_play_audio "$OUTFILE"
-echo "✅ Saved and played: $OUTFILE (provider: $TTS_PROVIDER)"
+# Playback, or file output for a voice satellite
+jarvis_tts_deliver_audio "$OUTFILE"

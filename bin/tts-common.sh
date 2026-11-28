@@ -166,3 +166,19 @@ jarvis_tts_play_audio() {
 
     jarvis_tts_play_audio_with_retry "$audio_file"
 }
+
+# Play finished speech on this host, or hand the file to a caller that plays it
+# somewhere else. A voice satellite sets JARVIS_TTS_OUTPUT_FILE for its replies.
+jarvis_tts_deliver_audio() {
+    local audio_file="$1"
+
+    if [ -n "${JARVIS_TTS_OUTPUT_FILE:-}" ]; then
+        jarvis_tts_require_audio_file "$audio_file" || return 1
+        mv -f "$audio_file" "$JARVIS_TTS_OUTPUT_FILE" || return 1
+        echo "✅ Saved: $JARVIS_TTS_OUTPUT_FILE"
+        return 0
+    fi
+
+    jarvis_tts_play_audio "$audio_file" || return 1
+    echo "✅ Saved and played: $audio_file (provider: ${TTS_PROVIDER:-unknown})"
+}

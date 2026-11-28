@@ -38,6 +38,7 @@ labeled research or historical documents.
 - **[INTELLIGENCE_LAYER.md](INTELLIGENCE_LAYER.md)** - 🧠 **Self-learning system** (tool traces, feedback metadata, Completion Guard outcomes, trigger-gated negative constraints)
 - **[CANVAS_SYSTEM.md](CANVAS_SYSTEM.md)** - 🎨 **Visual knowledge viewer** (rich content display, research results)
 - **[JARVIS_HEAD.md](JARVIS_HEAD.md)** - Optional on-host matrix face kiosk (rain + wake/TTS mouth)
+- **[VOICE_SATELLITE.md](VOICE_SATELLITE.md)** - Optional Echo Show (TECHO5) as a second wake word microphone and speaker
 - **[CANVAS_PDF_SHARING.md](CANVAS_PDF_SHARING.md)** - 📄 **Canvas PDF export and optional xAI public URLs** (preview, safety scan, expiry, history, revoke)
 - **[api/IMAGES.md](api/IMAGES.md)** - 🖼️ **Cloudflare CDN Upload** (permanent image hosting, multi-agent sharing, metadata tracking)
 - **[FEEDBACK_SYSTEM.md](FEEDBACK_SYSTEM.md)** - 📝 **LLM self-critique** (feedback grading, improvement suggestions, intelligence outcome updates)

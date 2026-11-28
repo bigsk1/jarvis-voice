@@ -27,6 +27,7 @@ def parser(*, legacy: bool = False) -> argparse.ArgumentParser:
     cli.add_argument('request', nargs='*', help='Natural-language request; quote it as one argument')
     cli.add_argument('--stdin', action='store_true', help='Read the request from stdin instead of arguments')
     cli.add_argument('--json', action='store_true', help='Print one complete JSON result, including status, tools, artifacts and errors')
+    cli.add_argument('--reply-before-cleanup', action='store_true', help=argparse.SUPPRESS)
     cli.add_argument('--verbose', action='store_true', help='Show startup, MCP and tool diagnostics on stderr')
     cli.add_argument('--no-context', action='store_true', help='Disable automatic recent-conversation context for this request')
     cli.add_argument('--no-tools', action='store_true', help='Answer without client tools, workflows or provider-hosted tools')
@@ -185,11 +186,22 @@ def _show_progress(event_type, **details):
     print(f'[Jarvis {event_type}] {json.dumps(details, ensure_ascii=False, default=str)}', file=sys.stderr)
 
 
+def _cleanup_registry(orch):
+    registry = getattr(orch, 'registry', None)
+    if registry is not None:
+        try:
+            registry.cleanup()
+        except Exception as exc:
+            print(f'CLI cleanup warning: {exc}', file=sys.stderr)
+
+
 def main(argv=None, *, legacy=False, orchestrator_factory=None, load_config_fn=None) -> int:
     import json
 
     cli = parser(legacy=legacy)
     args = cli.parse_args(argv)
+    if args.reply_before_cleanup and not args.json:
+        cli.error('--reply-before-cleanup requires --json')
     if args.stdin and args.request:
         cli.error('Use either request arguments or --stdin, not both')
     transcript = sys.stdin.read() if args.stdin else ' '.join(args.request)
@@ -221,83 +233,84 @@ def main(argv=None, *, legacy=False, orchestrator_factory=None, load_config_fn=N
         os.environ.pop('JARVIS_DEBUG', None)
     orch = None
     code = 1
-    with diagnostics(args.verbose):
-        try:
-            sys.path.insert(0, str(ROOT))
-            sys.path.insert(0, str(ROOT / 'lib'))
-            sys.path.insert(0, str(ROOT / 'orchestrator'))
-            from config_loader import get_config_value, get_float, load_config
+    try:
+        with diagnostics(args.verbose):
+            try:
+                sys.path.insert(0, str(ROOT))
+                sys.path.insert(0, str(ROOT / 'lib'))
+                sys.path.insert(0, str(ROOT / 'orchestrator'))
+                from config_loader import get_config_value, get_float, load_config
 
-            from lib.background_tasks.admission import reject_background_result
-            if load_config_fn is None and not (ROOT / 'config' / (args.mode + '.env')).is_file():
-                raise ValueError(f'Create config/{args.mode}.env through normal Jarvis setup before using this mode')
-            (load_config_fn or load_config)(args.mode)
-            if orchestrator_factory is None:
-                from orchestrator_v2 import Orchestrator
-                orchestrator_factory = Orchestrator
-            excluded = os.environ.get('JARVIS_SELF_PLAY_EXCLUDED_TOOLS') or os.environ.get('JARVIS_EXCLUDED_TOOLS', '')
-            exclusions = sorted(set(args.exclude_tool) | {name.strip() for name in excluded.split(',') if name.strip()})
-            orch = orchestrator_factory(args.mode)
-            progress_setter = getattr(orch, 'set_progress_callback', None)
-            if args.verbose and callable(progress_setter):
-                progress_setter(_show_progress)
-            options = {
-                'excluded_tools': exclusions,
-                'original_query': original_query,
-                'request_source': args.request_source,
-            }
-            if args.no_tools:
-                options['tool_policy'] = 'none'
-            result = reject_background_result(orch.process(transcript, **options))
-            code = 0 if result.get('ok') else 1
-            collect = args.feedback
-            if not collect and get_config_value('FEEDBACK_RANDOM_ENABLED', 'false').lower() == 'true':
-                import random
-                collect = random.random() < get_float('FEEDBACK_RANDOM_CHANCE', 0.0)
-            if collect:
-                try:
-                    _feedback(orch, result, transcript, args.mode)
-                except Exception as exc:
-                    result['feedback_error'] = str(exc)
-            if args.speak:
-                try:
-                    _speak(result, args.mode)
-                except Exception as exc:
-                    result['tts_error'] = str(exc)
-                    code = 1
-        except KeyboardInterrupt:
-            code = 130
-            result = {'ok': False, 'cancelled': True, 'completion': 'unknown', 'tools_used': [],
-                      'speech': 'Interrupted. Remote work may still be running; inspect accepted jobs before retrying.',
-                      'error': 'CLI interrupted'}
-        except Exception as exc:
-            import traceback
-            if args.verbose:
-                traceback.print_exc()
-            result = {'ok': False, 'completion': 'unknown', 'tools_used': [],
-                      'speech': f'Jarvis could not complete the request: {exc}',
-                      'error': str(exc), 'error_type': type(exc).__name__}
-        finally:
-            registry = getattr(orch, 'registry', None)
-            if registry is not None:
-                try:
-                    registry.cleanup()
-                except Exception as exc:
-                    print(f'CLI cleanup warning: {exc}', file=sys.stderr)
+                from lib.background_tasks.admission import reject_background_result
+                if load_config_fn is None and not (ROOT / 'config' / (args.mode + '.env')).is_file():
+                    raise ValueError(f'Create config/{args.mode}.env through normal Jarvis setup before using this mode')
+                (load_config_fn or load_config)(args.mode)
+                if orchestrator_factory is None:
+                    from orchestrator_v2 import Orchestrator
+                    orchestrator_factory = Orchestrator
+                excluded = os.environ.get('JARVIS_SELF_PLAY_EXCLUDED_TOOLS') or os.environ.get('JARVIS_EXCLUDED_TOOLS', '')
+                exclusions = sorted(set(args.exclude_tool) | {name.strip() for name in excluded.split(',') if name.strip()})
+                orch = orchestrator_factory(args.mode)
+                progress_setter = getattr(orch, 'set_progress_callback', None)
+                if args.verbose and callable(progress_setter):
+                    progress_setter(_show_progress)
+                options = {
+                    'excluded_tools': exclusions,
+                    'original_query': original_query,
+                    'request_source': args.request_source,
+                }
+                if args.no_tools:
+                    options['tool_policy'] = 'none'
+                result = reject_background_result(orch.process(transcript, **options))
+                code = 0 if result.get('ok') else 1
+                collect = args.feedback
+                if not collect and get_config_value('FEEDBACK_RANDOM_ENABLED', 'false').lower() == 'true':
+                    import random
+                    collect = random.random() < get_float('FEEDBACK_RANDOM_CHANCE', 0.0)
+                if collect:
+                    try:
+                        _feedback(orch, result, transcript, args.mode)
+                    except Exception as exc:
+                        result['feedback_error'] = str(exc)
+                if args.speak:
+                    try:
+                        _speak(result, args.mode)
+                    except Exception as exc:
+                        result['tts_error'] = str(exc)
+                        code = 1
+            except KeyboardInterrupt:
+                code = 130
+                result = {'ok': False, 'cancelled': True, 'completion': 'unknown', 'tools_used': [],
+                          'speech': 'Interrupted. Remote work may still be running; inspect accepted jobs before retrying.',
+                          'error': 'CLI interrupted'}
+            except Exception as exc:
+                import traceback
+                if args.verbose:
+                    traceback.print_exc()
+                result = {'ok': False, 'completion': 'unknown', 'tools_used': [],
+                          'speech': f'Jarvis could not complete the request: {exc}',
+                          'error': str(exc), 'error_type': type(exc).__name__}
+            finally:
+                if not args.reply_before_cleanup:
+                    _cleanup_registry(orch)
 
-    if args.debug_thinking and result.get('thinking'):
-        from thinking import format_thinking_display
-        print(format_thinking_display(result['thinking']), file=sys.stderr)
-    if args.json:
-        print(json.dumps(result, ensure_ascii=False))
-    else:
-        print(_answer(result))
-        if args.feedback and result.get('feedback'):
-            _show_feedback(result['feedback'])
-        for key in ('feedback_error', 'tts_error'):
-            if result.get(key):
-                print(f'{key}: {result[key]}', file=sys.stderr)
-    return code
+        if args.debug_thinking and result.get('thinking'):
+            from thinking import format_thinking_display
+            print(format_thinking_display(result['thinking']), file=sys.stderr)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+        else:
+            print(_answer(result))
+            if args.feedback and result.get('feedback'):
+                _show_feedback(result['feedback'])
+            for key in ('feedback_error', 'tts_error'):
+                if result.get(key):
+                    print(f'{key}: {result[key]}', file=sys.stderr)
+        return code
+    finally:
+        if args.reply_before_cleanup and orch is not None:
+            with diagnostics(args.verbose):
+                _cleanup_registry(orch)
 
 
 if __name__ == '__main__':

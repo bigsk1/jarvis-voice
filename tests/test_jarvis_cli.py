@@ -241,8 +241,10 @@ def test_tts_failure_keeps_successful_work_and_reports_delivery_error(runner, mo
 
 
 @pytest.mark.parametrize('script', ['question-orchestrator.sh', 'question-orchestrator-local.sh'])
-def test_voice_wrapper_speaks_structured_failure_before_returning_nonzero(tmp_path, script):
+@pytest.mark.parametrize(('ok', 'status'), [('true', 0), ('false', 1)])
+def test_voice_wrapper_speaks_before_cleanup_and_preserves_result_status(tmp_path, script, ok, status):
     import shutil
+    import time
 
     if not shutil.which('jq'):
         pytest.skip('Voice wrapper requires jq')
@@ -251,6 +253,8 @@ def test_voice_wrapper_speaks_structured_failure_before_returning_nonzero(tmp_pa
     (checkout / 'lib').mkdir()
     audio = tmp_path / 'audio'
     spoken = tmp_path / 'spoken.txt'
+    release = tmp_path / 'release-cleanup'
+    cleaned = tmp_path / 'cleaned'
     shutil.copyfile(ROOT / 'bin' / script, checkout / 'bin' / script)
     (checkout / 'lib/config_loader.sh').write_text('load_config() { AUDIO_DIR="$TEST_AUDIO_DIR"; }\n')
     for mode_script in ('say.sh', 'say-local.sh'):
@@ -265,19 +269,41 @@ case "$1" in
  */orchestrator_v2.py)
    [[ " $* " == *" --voice-progress "* ]] || exit 2
    [[ " $* " == *" --request-source voice "* ]] || exit 2
-   printf '%s\\n' '{"ok":false,"speech":"The fixture provider is unavailable."}'
-   exit 1 ;;
+   [[ " $* " == *" --reply-before-cleanup "* ]] || exit 2
+   printf '{"ok":%s,"speech":"Fixture speech."}\\n' "$TEST_RESULT_OK"
+   for ((attempt=0; attempt<600; attempt++)); do
+     if [[ -e "$TEST_RELEASE_CLEANUP" ]]; then
+       touch "$TEST_CLEANED"
+       exit "$TEST_RESULT_STATUS"
+     fi
+     sleep 0.01
+   done
+   exit 3 ;;
  */tts-normalize.py) printf '%s\\n' "$2" ;;
  *) exit 2 ;;
 esac
 ''')
     fake_python.chmod(0o755)
-    process = subprocess.run(['bash', str(checkout / 'bin' / script), 'test question'],
-                             env=dict(os.environ, PATH=f"{fake_bin}:{os.environ['PATH']}",
-                                      TEST_AUDIO_DIR=str(audio), TEST_SPOKEN_FILE=str(spoken)),
-                             capture_output=True, text=True)
-    assert process.returncode == 1, process.stderr
-    assert spoken.read_text().strip() == 'The fixture provider is unavailable.'
+    with subprocess.Popen(
+        ['bash', str(checkout / 'bin' / script), 'test question'],
+        env=dict(os.environ, PATH=f"{fake_bin}:{os.environ['PATH']}", TEST_AUDIO_DIR=str(audio),
+                 TEST_SPOKEN_FILE=str(spoken), TEST_RELEASE_CLEANUP=str(release), TEST_CLEANED=str(cleaned),
+                 TEST_RESULT_OK=ok, TEST_RESULT_STATUS=str(status)),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as process:
+        try:
+            deadline = time.monotonic() + 4
+            while not spoken.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert spoken.exists(), 'playback waited for cleanup'
+            with pytest.raises(subprocess.TimeoutExpired):
+                process.wait(timeout=0.1)
+        finally:
+            release.touch()
+            _, stderr = process.communicate(timeout=5)
+        assert process.returncode == status, stderr
+    assert cleaned.exists()
+    assert spoken.read_text().strip() == 'Fixture speech.'
 
 
 @pytest.mark.parametrize('verbose', [False, True])

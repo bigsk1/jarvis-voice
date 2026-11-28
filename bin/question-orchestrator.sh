@@ -141,7 +141,13 @@ echo "$TRANSCRIPT" > "$TRANSCRIPT_FILE"
 echo "🧠 Processing with orchestrator..."
 configure_wake_response_style
 ORCH_ERR_LOG="$AUDIO_DIR/logs/orchestrator-${TIMESTAMP}.stderr"
-ORCH_RESULT=$(python3 "$ORCHESTRATOR" cloud "$TRANSCRIPT" --json --voice-progress --request-source voice 2>"$ORCH_ERR_LOG") || true
+# Read the completed JSON answer as soon as it is flushed. Wait for cleanup on exit.
+exec {ORCH_REPLY_FD}< <(exec python3 "$ORCHESTRATOR" cloud "$TRANSCRIPT" \
+    --json --voice-progress --request-source voice --reply-before-cleanup 2>"$ORCH_ERR_LOG")
+ORCH_PID=$!
+trap 'wait "$ORCH_PID" || true' EXIT
+IFS= read -r ORCH_RESULT <&"$ORCH_REPLY_FD" || true
+exec {ORCH_REPLY_FD}<&-
 
 if [ -z "$ORCH_RESULT" ] || ! echo "$ORCH_RESULT" | jq -e . >/dev/null 2>&1; then
     echo "❌ Orchestrator returned invalid JSON" >&2

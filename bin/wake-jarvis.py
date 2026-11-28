@@ -13,6 +13,7 @@ SCRIPT_DIR = os.path.dirname(SCRIPT_PATH)
 sys.path.insert(0, os.path.join(SCRIPT_DIR, '..', 'lib'))
 from config_loader import load_config, get_config_value, get_int, get_float
 from head_events import emit as emit_head_event
+from satellite_launcher import start_satellite, stop_satellite  # noqa: E402
 from model_catalog import get_provider_fallback_model
 from tts_normalizer import normalize_tts_text
 from tts_style_tags import configured_speech_tag_options  # noqa: E402
@@ -289,7 +290,9 @@ def handle_trigger():
 
 def main():
     print(f"🎙️  Listening for '{WAKE_MODEL.replace('_',' ')}'... Ctrl+C to quit.")
+    satellite = None
     try:
+        satellite = start_satellite('cloud')
         start_stream()
         while True:
             if trigger_evt.wait(timeout=0.2):
@@ -299,6 +302,7 @@ def main():
     except KeyboardInterrupt:
         print("\n👋 Bye.")
     finally:
+        stop_satellite(satellite)
         try:
             stop_stream()
         finally:

@@ -1,0 +1,125 @@
+# Voice satellite (Echo Show running TECHO5)
+
+An old Echo Show in another room can be a second Jarvis microphone and speaker.
+The Echo runs [TECHO5](https://github.com/HuskerMinion/techo5), which replaces
+Fire OS and detects "Hey Jarvis" on the device. Jarvis answers with the same
+speech providers, voice, tools, and response style as the wake listener on the
+Jarvis host. Home Assistant is not needed.
+
+This is optional and off by default. Nothing starts unless
+`JARVIS_SATELLITE_ENABLED=true` is set.
+
+## How a turn works
+
+1. The Echo hears "Hey Jarvis" and records the request.
+2. It streams the recording to the Jarvis host, which transcribes it with
+   `bin/stt.py` (the mode's `STT_PROVIDER`).
+3. It sends the text to the host's chat endpoint. Jarvis runs it as a voice turn
+   through the orchestrator, with `JARVIS_WAKE_RESPONSE_STYLE` and the wake word
+   limits applied.
+4. It sends the reply to the host for speech. `say.sh` or `say-local.sh`
+   generates it with the mode's `TTS_PROVIDER`, and the Echo plays it.
+
+The service runs in the mode the wake listener was started in: `./jarvis`
+serves the satellite in cloud mode, `./jarvis-local` in local mode. It stops
+when the wake listener stops.
+
+## Set up the Echo
+
+Follow TECHO5's [getting started guide](https://github.com/HuskerMinion/techo5/blob/main/docs/getting-started.md).
+The install unlocks the bootloader and erases Fire OS. It can brick the device.
+Supported models are the Echo Show 5 (1st and 2nd gen) and the Echo Show 8
+(1st gen); the Show 8 2nd gen has its own install.
+
+The USB cable is used only to install. Afterwards the Echo reaches the Jarvis
+host over Wi-Fi. It does not need the internet for voice: a firewall rule that
+allows only the Jarvis host is enough. Give the Echo a fixed address. TECHO5
+uses the internet only for update checks, network time, radio, and weather. With
+the internet blocked, set **Network → Time server** on its setup page to a time
+server on your network so its clock stays right.
+
+## Enable the service
+
+Add these to the mode file of each wake mode you use (`config/cloud.env`,
+`config/local.env`):
+
+```bash
+JARVIS_SATELLITE_ENABLED=true
+JARVIS_SATELLITE_KEY=<long random key>
+JARVIS_SATELLITE_HOST=<this host's LAN address>
+JARVIS_SATELLITE_ALLOWED_IPS=<the Echo's address>
+```
+
+`JARVIS_SATELLITE_CHAT_PORT` (default `8879`) and
+`JARVIS_SATELLITE_SPEECH_PORT` (default `10300`) change the ports. Restart the
+wake listener. It prints a `Satellite ready` line with the addresses in use.
+
+Only this host and the addresses in `JARVIS_SATELLITE_ALLOWED_IPS` are served.
+The speech protocol has no key of its own, so that list is what keeps other
+devices on the network from using your speech providers. The chat endpoint also
+requires the key. If the host runs a firewall, allow the two ports from the Echo.
+
+## Point the Echo at Jarvis
+
+Open the Echo's setup page (`http://<echo address>:8181/setup`), then **Voice →
+Voice assistant**:
+
+| Field | Value |
+| --- | --- |
+| Answered by | Speech and a chat model, directly |
+| Speech to text | `<host address>:10300` |
+| Text to speech | `<host address>:10300` |
+| Voice | leave empty |
+| Chat model endpoint | `http://<host address>:8879/v1` |
+| Key | the value of `JARVIS_SATELLITE_KEY` |
+
+Set the wake word to **Hey Jarvis** on the device (swipe down, **Sound**,
+**Wake word**).
+
+## Limits
+
+- Jarvis answers every request with its own tools. The Echo's built-in timers,
+  alarms, and voice volume control are not used, because TECHO5 runs those only
+  when its chat model asks for them. A timer or reminder set by voice is a
+  Jarvis reminder and is announced where Jarvis announces reminders.
+- The Echo speaks only in reply to a request. Jarvis cannot start speech on it,
+  and spoken progress updates are off for satellite turns.
+- TECHO5 waits up to 60 seconds on the chat request. The bridge sends the
+  completed answer while Jarvis finishes cleaning up its MCP connections.
+  If the answer is still pending at 55 seconds, the bridge tells the Echo it
+  could not confirm the request. The turn can finish on the host without
+  sending a second reply. Check the result before repeating a request that
+  changes something.
+- A request and its reply are limited to about 90 seconds of recording and
+  about two and a half minutes of speech.
+- The wake listener on the host and the Echo do not coordinate. If both hear
+  "Hey Jarvis" in the same room, both answer and a command runs twice. Keep them
+  in different rooms.
+- Follow-ups use Jarvis's own recent-conversation context, shared with the wake
+  listener, not the Echo's conversation memory.
+
+## Troubleshooting
+
+On the Jarvis host, follow satellite requests from the repository directory with
+`tail -F logs/satellite-requests.jsonl`. The same events appear in the wake
+listener's terminal or tmux pane. The file rotates at 1 MiB and keeps two older
+files. An entry includes the operation, mode, source and destination addresses
+and ports, outcome, duration, UTC timestamp, and HTTP status for chat. Chat
+outcomes distinguish `timeout`, `worker_error`, and `invalid_reply` so a slow
+turn and an invalid or failed result are visible separately. API keys, headers,
+text, and audio are excluded.
+
+To compare a UniFi event with the bridge log, match the source port and
+destination port around the event time. Each entry is written when the bridge
+finishes handling the request. Traffic dropped before it reaches the bridge
+does not appear here.
+
+- **No `Satellite ready` line:** check that the mode has the bridge enabled and
+  a satellite key set. Check the wake terminal for startup errors such as a
+  port already being in use. Both listeners must start before the line appears.
+- **The Echo says it cannot reach a server:** check `JARVIS_SATELLITE_HOST` is
+  the address the Echo uses, that the Echo's address is in
+  `JARVIS_SATELLITE_ALLOWED_IPS`, and that no firewall blocks the two ports.
+- **Speech fails only on the Echo:** test the same mode on the host with
+  `./bin/say.sh "test"` (or `say-local.sh`) and `bin/stt.py --mode <mode> <wav>`.
+  The satellite uses exactly those commands.
