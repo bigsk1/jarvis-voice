@@ -24,6 +24,11 @@ The service runs in the mode the wake listener was started in: `./jarvis`
 serves the satellite in cloud mode, `./jarvis-local` in local mode. It stops
 when the wake listener stops.
 
+Native wake and Echo requests give the model voice context before it chooses
+tools. The guidance accounts for accidental activation and recorded background
+speech, and allows clear short follow-ups. The transcript remains the user
+message.
+
 ## Set up the Echo
 
 Follow TECHO5's [getting started guide](https://github.com/HuskerMinion/techo5/blob/main/docs/getting-started.md).

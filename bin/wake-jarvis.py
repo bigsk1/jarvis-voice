@@ -218,7 +218,7 @@ def start_stream():
     stream.start()
 
 def run_question_with_head_keepalive(command):
-    """Run one Q&A process while renewing the optional head's listen lease."""
+    """Run a wake session while renewing the optional head's listen lease."""
     stop_keepalive = threading.Event()
 
     def keep_head_listening():
@@ -260,7 +260,7 @@ def handle_trigger():
     should_exit = False
     try:
         print("🎤 Starting question capture…", flush=True)
-        result = run_question_with_head_keepalive(["bash", ASK])
+        result = run_question_with_head_keepalive(["bash", ASK, "--wake-session"])
         should_exit = result.returncode == 20
         if result.returncode not in (0, 20):
             print(

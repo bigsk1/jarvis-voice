@@ -202,7 +202,7 @@ def start_stream():
     stream.start()
 
 def run_question_with_head_keepalive(command):
-    """Run one Q&A process while renewing the optional head's listen lease."""
+    """Run a wake session while renewing the optional head's listen lease."""
     stop_keepalive = threading.Event()
 
     def keep_head_listening():
@@ -243,7 +243,7 @@ def handle_trigger():
     # Local pipeline
     should_exit = False
     try:
-        result = run_question_with_head_keepalive([ASK])
+        result = run_question_with_head_keepalive([ASK, "--wake-session"])
         should_exit = result.returncode == 20
     except Exception as e:
         print(f"question-mic-local.sh failed: {e}", file=sys.stderr)

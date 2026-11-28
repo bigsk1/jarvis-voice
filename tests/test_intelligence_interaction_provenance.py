@@ -189,7 +189,8 @@ def test_legacy_snapshot_metadata_stays_stored_but_outside_reflection_input(tmp_
 
 
 @pytest.mark.parametrize("long_original", [False, True])
-def test_retry_preserves_original_source_and_request_boundary(long_original):
+@pytest.mark.parametrize("source", ["api", "voice"])
+def test_retry_preserves_original_source_and_request_boundary(long_original, source):
     orch = make_orchestrator(
         routes=[{"intent": "tool", "tool_name": "get_time", "arguments": {}},
                 {"intent": "qa", "text_response": "Could not get the time."}],
@@ -198,9 +199,9 @@ def test_retry_preserves_original_source_and_request_boundary(long_original):
     captured = {}
     original = "q" * 10000 + " OMITTED_QUERY_SUFFIX" if long_original else "again"
     with patch.object(intelligence_hooks, "record_interaction", side_effect=lambda **kw: captured.update(kw) or 8):
-        orch.process("wrapper\nUser's request: " + original, original_query=original, request_source="api")
+        orch.process("wrapper\nUser's request: " + original, original_query=original, request_source=source)
     assert orch.router.route.call_count == 2
-    expected = {"version": 1, "source": "api", "user_query": original[:10000]}
+    expected = {"version": 1, "source": source, "user_query": original[:10000]}
     if long_original:
         expected["user_query_truncated"] = True
     assert captured["query"] == original[:10000]
@@ -209,6 +210,7 @@ def test_retry_preserves_original_source_and_request_boundary(long_original):
     assert orch._log_conversation.call_args.args[0] == original[:10000]
     for call in orch.router.route.call_args_list:
         assert "wrapper\nUser's request: " in call.args[0]
+        assert call.kwargs["request_source"] == source
     assert "temporary failure" in orch.router.route.call_args.args[0]
 
 

@@ -145,6 +145,7 @@ def test_wake_greeting_normalizes_using_effective_provider(script_name, provider
     handler = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "handle_trigger")
     run = Mock(return_value=SimpleNamespace(returncode=0))
     values = {"WAKE_GREETINGS": SAMPLE}
+    questions = Mock(return_value=SimpleNamespace(returncode=20))
     if provider is not None:
         values["TTS_PROVIDER"] = provider
     namespace = {
@@ -152,7 +153,7 @@ def test_wake_greeting_normalizes_using_effective_provider(script_name, provider
         "normalize_tts_text": normalize_tts_text,
         "configured_speech_tag_options": configured_speech_tag_options,
         "subprocess": SimpleNamespace(run=run),
-        "run_question_with_head_keepalive": lambda _command: SimpleNamespace(returncode=20),
+        "run_question_with_head_keepalive": questions,
         "stop_stream": lambda: None,
         "emit_head_event": lambda _event: None,
         "SAY": "test-say-script",
@@ -162,6 +163,7 @@ def test_wake_greeting_normalizes_using_effective_provider(script_name, provider
     exec(compile(ast.Module(body=[handler], type_ignores=[]), str(path), "exec"), namespace)
 
     assert namespace["handle_trigger"]() is False
+    assert questions.call_args.args[0][-2:] == ["test-question-script", "--wake-session"]
 
     speech = run.call_args.args[0][1]
     assert speech == ("Visit Worcester." if provider == "openai" else SAMPLE)

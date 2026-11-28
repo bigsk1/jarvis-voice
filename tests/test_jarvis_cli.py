@@ -259,6 +259,7 @@ def test_voice_wrapper_speaks_before_cleanup_and_preserves_result_status(
     release = tmp_path / 'release-cleanup'
     cleaned = tmp_path / 'cleaned'
     shutil.copyfile(ROOT / 'bin' / script, checkout / 'bin' / script)
+    shutil.copyfile(ROOT / 'bin/question-orchestrator-common.sh', checkout / 'bin/question-orchestrator-common.sh')
     (checkout / 'lib/config_loader.sh').write_text(
         'load_config() {\n'
         '    AUDIO_DIR="$TEST_AUDIO_DIR"\n'
@@ -290,7 +291,7 @@ case "$1" in
      sleep 0.01
    done
    exit 3 ;;
- */tts-normalize.py) printf '%s\\n' "$2" ;;
+ */tts-normalize.py) printf '%s\\n' "${@: -1}" ;;
  *) exit 2 ;;
 esac
 ''')
@@ -392,6 +393,21 @@ def test_stdin_preserves_outer_indentation_and_newlines(runner, monkeypatch, cap
     assert run(['--stdin', '--json']) == 0
     assert observed['request'] == text
     assert json.loads(capfd.readouterr().out)['ok']
+
+
+def test_native_followup_passes_explicit_context_without_changing_user_request(runner, monkeypatch):
+    import io
+
+    run, observed, _ = runner
+    history = [
+        {'role': 'user', 'content': 'Remind me to water the plants.'},
+        {'role': 'assistant', 'content': 'Did you mean tomorrow?'},
+    ]
+    monkeypatch.setattr(sys, 'stdin', io.StringIO(json.dumps(history)))
+    assert run(['--json', '--no-context', '--request-source', 'voice', '--voice-history-stdin', 'Yes.']) == 0
+    assert observed['request'] == observed['options']['original_query'] == 'Yes.'
+    assert observed['options']['conversation_history'] == history
+    assert observed['context'] == 'false'
 
 
 @pytest.mark.parametrize('as_json', [False, True])

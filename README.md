@@ -772,6 +772,14 @@ See the [complete CLI guide](jarvis-cli/README.md) and [agent skill](jarvis-cli/
 
 Say **"Hey Jarvis"** to wake it up!
 
+When Jarvis finishes speaking a question, the native microphone opens for a
+follow-up. You can answer up to twice without another wake word or greeting.
+Start replying within about four seconds. Silence or a follow-up recording that
+hits `MAX_RECORD_TIME` returns Jarvis to wake-word listening. Saying “bye” or
+“goodbye” ends the current voice exchange.
+Set `JARVIS_WAKE_FOLLOWUP_SECONDS` in your mode env to choose a window of 1–10
+whole seconds or set it to `0` to turn off native follow-ups.
+
 ### 5. Start All Services (Recommended)
 
 Start everything with one command using tmux sessions (make sure cloud.env and/or local.env is all setup first!):

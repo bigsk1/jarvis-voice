@@ -121,8 +121,10 @@ def test_router_sends_hint_without_adding_search_schemas_or_chat_only_tools():
     assert router.provider.calls[1]["tools"] == []
 
 
-def _background_policy_call(request, context, *, version="v4", tool_policy="auto", now=None,
-                            registry=None, excluded_tools=()):
+def _request_policy_call(
+    request, context=None, *, version="v4", tool_policy="auto", now=None,
+    registry=None, excluded_tools=(), request_source="unknown",
+):
     router = LLMRouter.__new__(LLMRouter)
     router.mode = "cloud"
     router.registry = registry if registry is not None else _Registry()
@@ -142,8 +144,39 @@ def _background_policy_call(request, context, *, version="v4", tool_policy="auto
          patch("router_v2.datetime") as clock:
         clock.now.return_value = now or datetime(2026, 10, 15, 12, tzinfo=ZoneInfo("UTC"))
         router.route(request, background_context=context, tool_policy=tool_policy,
-                     excluded_tools=list(excluded_tools))
+                     excluded_tools=list(excluded_tools), request_source=request_source)
     return router.provider.calls[-1]
+
+
+@pytest.mark.parametrize("source", ["voice", "web", "cli"])
+def test_voice_context_is_system_only_and_preserves_the_request(source):
+    query = "What time is it?"
+    registry = _Registry()
+    with patch.object(registry, "find_tools", wraps=registry.find_tools) as retrieve:
+        call = _request_policy_call(query, registry=registry, request_source=source)
+    assert call["messages"] == [{"role": "user", "content": query}]
+    assert retrieve.call_args.args[0] == query
+    prompt = call["system_prompt"]
+    assert ("VOICE REQUEST CONTEXT:" in prompt) is (source == "voice")
+    if source == "voice":
+        assert prompt.startswith("VOICE REQUEST CONTEXT:")
+        assert "background conversation or audio playback" in prompt
+        assert "short follow-ups that make sense in context" in prompt
+        assert "without calling any tools or asking a follow-up" in prompt
+
+
+def test_voice_context_preserves_inherited_system_prompt():
+    messages = [{"role": "tool", "tool_call_id": "fixture-call", "content": "The current time is noon."}]
+    request = ProviderRouteInput(
+        tool_retrieval_query="What time is it?",
+        messages=messages,
+        system_prompt=None,
+        previous_response_id="fixture-response",
+        continuation_mode="structural",
+    )
+    call = _request_policy_call(request, request_source="voice")
+    assert call["messages"] == messages
+    assert call["system_prompt"] is None
 
 
 @pytest.mark.parametrize("version", ["v1", "v2", "v3", "v4"])
@@ -160,7 +193,7 @@ def test_specialist_policies_follow_profile_availability_and_request_exclusions(
 ):
     registry = _Registry()
     registry.tools.update({name: _tool(name, enabled=name not in disabled) for name in names})
-    call = _background_policy_call("Explain what is available", None, version=version,
+    call = _request_policy_call("Explain what is available", None, version=version,
                                    registry=registry, excluded_tools=excluded)
     prompt = call["system_prompt"]
     assert ("CONFIGURED EMAIL RECIPIENTS:" in prompt) is email
@@ -177,7 +210,7 @@ def test_specialist_policies_follow_profile_availability_and_request_exclusions(
 def test_background_receipt_policy_is_system_only_for_every_prompt_version(version):
     query = "Get the current Bitcoin price."
     context = WebTaskContext(object(), "fixture-request", ("fixture",))
-    call = _background_policy_call(query, context, version=version)
+    call = _request_policy_call(query, context, version=version)
 
     assert call["messages"] == [{"role": "user", "content": query}]
     assert call["system_prompt"].count("A background acceptance receipt") == 1
@@ -189,13 +222,13 @@ def test_background_receipt_policy_is_system_only_for_every_prompt_version(versi
 
 @pytest.mark.parametrize("context", [None, object(), WebTaskContext(object(), "fixture-request", ())])
 def test_background_receipt_policy_requires_selected_web_context(context):
-    call = _background_policy_call("Get the current Bitcoin price.", context)
+    call = _request_policy_call("Get the current Bitcoin price.", context)
     assert "background acceptance receipt" not in call["system_prompt"]
 
 
 def test_chat_only_does_not_receive_background_receipt_policy():
     context = WebTaskContext(object(), "fixture-request", ("fixture",))
-    call = _background_policy_call("Explain Bitcoin.", context, tool_policy="none")
+    call = _request_policy_call("Explain Bitcoin.", context, tool_policy="none")
     assert "background acceptance receipt" not in call["system_prompt"]
     assert call["tools"] == []
 
@@ -203,7 +236,7 @@ def test_chat_only_does_not_receive_background_receipt_policy():
 def test_chat_only_omits_specialist_policies_even_when_profile_enables_them():
     registry = _Registry()
     registry.tools.update({name: _tool(name) for name in ("email_contacts", "flight_search")})
-    call = _background_policy_call("Explain email", None, tool_policy="none", registry=registry)
+    call = _request_policy_call("Explain email", None, tool_policy="none", registry=registry)
     assert "CONFIGURED EMAIL RECIPIENTS:" not in call["system_prompt"]
     assert "LIVE FLIGHT STATUS:" not in call["system_prompt"]
     assert "CHAT ONLY MODE" in call["system_prompt"]
@@ -221,7 +254,7 @@ def test_background_receipt_policy_preserves_structural_continuation_and_text_fa
         previous_response_id="fixture-response" if system_prompt is None else None,
         continuation_mode="structural" if system_prompt is None else "text_fallback",
     )
-    call = _background_policy_call(request, context)
+    call = _request_policy_call(request, context)
     assert call["messages"] == messages
     if system_prompt is None:
         assert call["system_prompt"] is None
@@ -232,23 +265,23 @@ def test_background_receipt_policy_preserves_structural_continuation_and_text_fa
 
 def test_background_receipt_policy_is_not_duplicated_in_a_supplied_system_prompt():
     context = WebTaskContext(object(), "fixture-request", ("fixture",))
-    first = _background_policy_call("Get the current Bitcoin price.", context)
+    first = _request_policy_call("Get the current Bitcoin price.", context)
     request = ProviderRouteInput(
         tool_retrieval_query="Continue from the prior result.",
         messages=[{"role": "user", "content": "Continue from the prior result."}],
         system_prompt=first["system_prompt"],
     )
-    call = _background_policy_call(request, context)
+    call = _request_policy_call(request, context)
     assert call["system_prompt"].count("A background acceptance receipt") == 1
 
 
 def test_background_receipt_policy_and_base_stay_in_the_stable_prefix_when_clock_changes():
     context = WebTaskContext(object(), "fixture-request", ("fixture",))
-    first = _background_policy_call(
+    first = _request_policy_call(
         "Get the current Bitcoin price.", context,
         now=datetime(2026, 10, 15, 12, tzinfo=ZoneInfo("UTC")),
     )["system_prompt"]
-    second = _background_policy_call(
+    second = _request_policy_call(
         "Get the current Bitcoin price.", context,
         now=datetime(2026, 10, 15, 13, tzinfo=ZoneInfo("UTC")),
     )["system_prompt"]

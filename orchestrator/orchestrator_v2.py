@@ -1900,6 +1900,7 @@ Mode: {self.mode}
                 previous_response_id=route_previous_response_id,
                 tool_rag_limit=tool_rag_limit,
                 tool_policy=tool_policy,
+                request_source=request_source,
             )
             if (
                 route.get("intent") == "error"
@@ -1932,6 +1933,7 @@ Mode: {self.mode}
                     previous_response_id=None,
                     tool_rag_limit=tool_rag_limit,
                     tool_policy=tool_policy,
+                    request_source=request_source,
                 )
             elif (
                 route.get("intent") == "error"
@@ -1962,6 +1964,7 @@ Mode: {self.mode}
                     previous_response_id=None,
                     tool_rag_limit=tool_rag_limit,
                     tool_policy=tool_policy,
+                    request_source=request_source,
                 )
             route = self._enforce_chat_only_route(
                 route,

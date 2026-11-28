@@ -99,6 +99,16 @@ _CHAT_ONLY_SYSTEM_POLICY = (
     "- Answer directly from the conversation context and your existing knowledge.\n"
     "- Do not emit a tool call. If current or external information is required, say that it cannot be fetched in Chat only mode."
 )
+_VOICE_REQUEST_SYSTEM_POLICY = (
+    "VOICE REQUEST CONTEXT:\n"
+    "This request came through the Jarvis voice interface. "
+    "An accidental wake can capture background conversation or audio playback. "
+    "Handle clear requests and short follow-ups that make sense in context normally. "
+    "For stray speech or an obvious accidental activation, give a brief acknowledgment "
+    "without calling any tools or asking a follow-up. "
+    "If the speaker appears to be addressing Jarvis but the intended request is unclear, "
+    "ask one short clarifying question before using tools."
+)
 _BACKGROUND_RECEIPT_SYSTEM_POLICY = (
     "A background acceptance receipt confirms admission, not completion. "
     "Say Jarvis queued the work; do not claim the remote provider accepted or started it without provider evidence. "
@@ -144,11 +154,15 @@ def _web_search_availability_hint(
 
 def _apply_request_system_policies(
     prompt: str | None, *, chat_only: bool, background_selected: bool,
+    request_source: str = "unknown",
 ) -> str | None:
     """Compose request policies without replacing an inherited continuation prompt."""
     if (prompt is not None and not chat_only and background_selected
             and _BACKGROUND_RECEIPT_SYSTEM_POLICY not in prompt):
         prompt = "\n\n".join((_BACKGROUND_RECEIPT_SYSTEM_POLICY, prompt))
+    if (prompt is not None and request_source == "voice"
+            and _VOICE_REQUEST_SYSTEM_POLICY not in prompt):
+        prompt = "\n\n".join((_VOICE_REQUEST_SYSTEM_POLICY, prompt))
     if chat_only:
         prompt = "\n\n".join(part for part in (prompt, _CHAT_ONLY_SYSTEM_POLICY) if part)
     return prompt
@@ -1240,6 +1254,7 @@ Default to titles whose original language is {media_language}. Use available TMD
         tool_rag_limit: int | None = None,
         tool_policy: str = "auto",
         background_context=None,
+        request_source: str = "unknown",
     ) -> dict[str, Any]:
         """
         Use LLM to determine intent and route appropriately.
@@ -1248,6 +1263,7 @@ Default to titles whose original language is {media_language}. Use available TMD
             transcript: Full routing prompt (intelligence, multi-turn context, etc.)
             excluded_tools: Optional list of tool names to exclude from selection
             typo_hint_source: Raw user request text for typo-RAG token scan only (embedding still uses full tool search string).
+            request_source: Trusted entry-point type used for request-specific system guidance.
             
         Returns:
             dict: Routing decision
@@ -1301,12 +1317,12 @@ Default to titles whose original language is {media_language}. Use available TMD
                 provider_shape=provider_shape,
                 responses_continuation_payload_items=0,
             )
-        # Keep this stable rule ahead of the composed prompt's changing clock/context.
         # Native continuations inherit the initial system message and deliberately pass None here.
         provider_system_prompt = _apply_request_system_policies(
             provider_system_prompt, chat_only=chat_only,
             background_selected=isinstance(background_context, WebTaskContext)
             and background_context.selected,
+            request_source=request_source,
         )
         
         # Only print if in interactive mode

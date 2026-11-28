@@ -9,6 +9,7 @@ import contextlib
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,6 +37,7 @@ def parser(*, legacy: bool = False) -> argparse.ArgumentParser:
     cli.add_argument('--speak', action='store_true', help='Also speak the final answer through the configured TTS provider')
     cli.add_argument('--voice-progress', action='store_true', help='Honor configured spoken progress updates (used by wake-word wrappers)')
     cli.add_argument('--request-source', choices=('cli', 'voice'), default='cli', help=argparse.SUPPRESS)
+    cli.add_argument('--voice-history-stdin', action='store_true', help=argparse.SUPPRESS)
     cli.add_argument('--debug-thinking', action='store_true', help='Enable visible reasoning and show it on stderr when the provider supports it')
     cli.add_argument('--feedback', action='store_true', help='Collect LLM QA feedback; show a summary on stderr or include it in JSON')
     return cli
@@ -204,6 +206,26 @@ def main(argv=None, *, legacy=False, orchestrator_factory=None, load_config_fn=N
         cli.error('--reply-before-cleanup requires --json')
     if args.stdin and args.request:
         cli.error('Use either request arguments or --stdin, not both')
+    history = None
+    if args.voice_history_stdin:
+        if args.request_source != 'voice' or args.stdin:
+            cli.error('Voice history requires a voice request passed as an argument')
+        try:
+            history = json.loads(sys.stdin.read(131_073))
+        except ValueError:
+            cli.error('Invalid voice history')
+        if (
+            not isinstance(history, list) or not 0 < len(history) <= 8 or len(history) % 2
+            or any(
+                not isinstance(message, dict)
+                or message.get('role') != ('user' if i % 2 == 0 else 'assistant')
+                or not isinstance(message.get('content'), str)
+                or len(message['content']) > 2048
+                for i, message in enumerate(history)
+            )
+        ):
+            cli.error('Invalid voice history')
+        history = [{'role': message['role'], 'content': message['content']} for message in history]
     transcript = sys.stdin.read() if args.stdin else ' '.join(args.request)
     if not transcript.strip():
         cli.error('Provide a nonempty request or pipe one with --stdin')
@@ -254,11 +276,13 @@ def main(argv=None, *, legacy=False, orchestrator_factory=None, load_config_fn=N
                 progress_setter = getattr(orch, 'set_progress_callback', None)
                 if args.verbose and callable(progress_setter):
                     progress_setter(_show_progress)
-                options = {
+                options: dict[str, Any] = {
                     'excluded_tools': exclusions,
                     'original_query': original_query,
                     'request_source': args.request_source,
                 }
+                if history is not None:
+                    options['conversation_history'] = history
                 if args.no_tools:
                     options['tool_policy'] = 'none'
                 result = reject_background_result(orch.process(transcript, **options))
