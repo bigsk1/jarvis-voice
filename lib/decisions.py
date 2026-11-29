@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import math
+import re
 import time
-from collections.abc import Sequence
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future
+from contextlib import AbstractContextManager, closing, nullcontext
+from contextvars import copy_context
 from dataclasses import dataclass
-from typing import Literal
+from functools import partial
+from queue import Empty, SimpleQueue
+from threading import Thread
+from typing import Literal, TypeVar
 from urllib.parse import urlsplit
 
 from config_loader import (
@@ -18,12 +25,16 @@ from config_loader import (
     get_scoped_config,
 )
 from http_client import http_request
+from http_observation import SocketBudget
 from llm_logger import get_logger
 from model_catalog import DECISION_MODEL_CATALOG, get_default_decision_model
-from ollama_utils import get_ollama_base_urls
-from requests import RequestException
+from ollama_utils import get_ollama_base_urls, is_ollama_cloud_direct_url, is_ollama_cloud_model
+from requests import RequestException, Response
 
 _OLLAMA_UNAVAILABLE_STATUS_CODES = {404, 500, 502, 503, 504}
+_ZERO_DURATION = re.compile(r"[+-]?(?:(?:0+(?:\.0*)?|\.0+)(?:ns|us|µs|μs|ms|s|m|h))+")
+_KeepAlive = str | int | float
+_T = TypeVar("_T")
 
 
 class DecisionError(RuntimeError):
@@ -62,6 +73,22 @@ class DecisionAnswer:
     confidence: float | None = None
 
 
+@dataclass(frozen=True)
+class DecisionWarmupResult:
+    host_index: int
+    success: bool
+    duration_ms: float
+    error: str | None
+
+
+_WARMUP_QUESTION = DecisionQuestion(
+    name="warmup",
+    instructions="Is an apple a fruit?",
+    kind="choice",
+    choices=(DecisionOption("yes", "It is a fruit."), DecisionOption("no", "It is not a fruit.")),
+)
+
+
 def _selected_config(mode: str | None) -> AbstractContextManager[object]:
     if mode is None or (get_scoped_config() is not None and mode == get_active_config_mode()):
         return nullcontext()
@@ -72,6 +99,37 @@ def decisions_enabled(*, mode: str | None = None) -> bool:
     """Report whether the selected configuration opts in to decisions."""
     with _selected_config(mode):
         return get_bool("JARVIS_DECISIONS_ENABLED", False)
+
+
+def decisions_warmup_enabled(*, mode: str | None = None) -> bool:
+    """Report whether startup should prewarm local Ollama decision models."""
+    with _selected_config(mode):
+        setting = (get_config_value("JARVIS_DECISIONS_WARMUP_ENABLED", "") or "").strip().lower()
+        return setting in {"", "true", "1", "yes", "on"} and _ollama_warmup_config() is not None
+
+
+def warm_ollama_decisions(*, mode: str | None = None) -> tuple[DecisionWarmupResult, ...]:
+    """Send one synthetic request to each eligible daemon, in parallel.
+
+    The startup-only switch does not apply to this entry point. Results are
+    ordered by configured host priority and use 1-based indices. Disabled
+    Decisions, cloud providers and zero keep-alive return no results.
+    """
+    with _selected_config(mode):
+        settings = _ollama_warmup_config()
+        if settings is None:
+            return ()
+        model, keep_alive, hosts = settings
+        timeout = _positive_timeout("JARVIS_DECISIONS_WARMUP_TIMEOUT_SECONDS", 45)
+        payload = _ollama_payload(model, keep_alive, "An apple is a fruit.", (_WARMUP_QUESTION,))
+        jobs = [
+            _start_worker(
+                partial(_warm_ollama_host, index, url, payload, model, timeout),
+                name="decisions-warmup",
+            )
+            for index, url in hosts
+        ]
+        return tuple(job.result() for job in jobs)
 
 
 def decide(
@@ -93,32 +151,85 @@ def decide(
         return _decide(text, questions)
 
 
-def _decide(text: str, questions: Sequence[DecisionQuestion]) -> dict[str, DecisionAnswer]:
+def _configured_provider() -> str:
     provider = (get_config_value("JARVIS_DECISIONS_PROVIDER", "") or "").strip().lower() or "ollama"
-    settings = DECISION_MODEL_CATALOG.get(provider)
-    if settings is None:
+    if provider not in DECISION_MODEL_CATALOG:
         raise DecisionError("JARVIS_DECISIONS_PROVIDER must be ollama or openai.")
+    return provider
+
+
+def _configured_model(provider: str) -> str:
     model = (get_config_value("JARVIS_DECISIONS_MODEL", "") or "").strip()
-    model = model or get_default_decision_model(provider)
-    timeout = get_int("JARVIS_DECISIONS_TIMEOUT_SECONDS", 10)
+    return model or get_default_decision_model(provider)
+
+
+def _positive_timeout(key: str, default: int) -> int:
+    timeout = get_int(key, default)
     if timeout <= 0:
-        raise DecisionError("JARVIS_DECISIONS_TIMEOUT_SECONDS must be positive.")
+        raise DecisionError(f"{key} must be positive.")
+    return timeout
+
+
+def _ollama_keep_alive() -> _KeepAlive:
+    value = (get_config_value("JARVIS_DECISIONS_OLLAMA_KEEP_ALIVE", "") or "").strip() or "30m"
+    try:
+        seconds = float(value)
+    except ValueError:
+        # Pass native Ollama duration strings through unchanged, except for
+        # zero durations, which are equivalent to the numeric unload value.
+        return 0 if _ZERO_DURATION.fullmatch(value) else value
+    if not math.isfinite(seconds):
+        raise DecisionError("JARVIS_DECISIONS_OLLAMA_KEEP_ALIVE must be a finite number or duration.")
+    return int(seconds) if seconds.is_integer() else seconds
+
+
+def _ollama_urls() -> list[str]:
+    override = (get_config_value("JARVIS_DECISIONS_OLLAMA_URL", "") or "").strip()
+    bases = [override] if override else get_ollama_base_urls()
+    return [_ollama_endpoint(base, DECISION_MODEL_CATALOG["ollama"]["endpoint"]) for base in bases]
+
+
+def _ollama_warmup_config() -> tuple[str, _KeepAlive, list[tuple[int, str]]] | None:
+    if not decisions_enabled() or _configured_provider() != "ollama":
+        return None
+    model = _configured_model("ollama")
+    if is_ollama_cloud_model(model):
+        return None
+    keep_alive = _ollama_keep_alive()
+    if keep_alive == 0:
+        return None
+    hosts = [
+        (index, url) for index, url in enumerate(_ollama_urls(), 1)
+        if not is_ollama_cloud_direct_url(f"https://{(urlsplit(url).hostname or '').rstrip('.')}")
+    ]
+    return (model, keep_alive, hosts) if hosts else None
+
+
+def _ollama_payload(
+    model: str, keep_alive: _KeepAlive, text: str, questions: Sequence[DecisionQuestion],
+) -> dict[str, object]:
+    return {
+        "model": model,
+        "state": text,
+        "questions": {q.name: _encode_question(q, "ollama") for q in questions},
+        "keep_alive": keep_alive,
+    }
+
+
+def _decide(text: str, questions: Sequence[DecisionQuestion]) -> dict[str, DecisionAnswer]:
+    provider = _configured_provider()
+    model = _configured_model(provider)
+    timeout = _positive_timeout("JARVIS_DECISIONS_TIMEOUT_SECONDS", 10)
     _validate_request(text, questions, provider)
 
-    endpoint = settings["endpoint"]
+    endpoint = DECISION_MODEL_CATALOG[provider]["endpoint"]
     headers: dict[str, str] = {}
     urls = [endpoint]
     if provider == "ollama":
-        override = (get_config_value("JARVIS_DECISIONS_OLLAMA_URL", "") or "").strip()
-        bases = [override] if override else get_ollama_base_urls()
-        urls = [_ollama_endpoint(base, endpoint) for base in bases]
+        urls = _ollama_urls()
         if not urls:
             raise DecisionError("No Ollama decision hosts are configured.")
-        payload = {
-            "model": model,
-            "state": text,
-            "questions": {q.name: _encode_question(q, provider) for q in questions},
-        }
+        payload = _ollama_payload(model, _ollama_keep_alive(), text, questions)
     else:
         key = (get_config_value("OPENAI_API_KEY", "") or "").strip()
         if not key:
@@ -135,15 +246,13 @@ def _decide(text: str, questions: Sequence[DecisionQuestion]) -> dict[str, Decis
     error = "Decisions request could not be completed."
     try:
         if provider == "ollama":
-            data = _request_ollama(urls, payload, timeout)
-            answers = data.get("answers")
+            data, result = _request_ollama(urls, payload, questions, timeout)
+            if isinstance(result, DecisionError):
+                raise result
         else:
             data = _request(provider, urls[0], payload, timeout, headers=headers)
-            answers = _index_openai_answers(data.get("answers"))
+            result = _parse_response(data, questions, provider)
 
-        if not isinstance(answers, dict) or answers.keys() != {q.name for q in questions}:
-            raise DecisionError("Decisions response did not answer every requested question exactly once.")
-        result = {q.name: _parse_answer(q, answers[q.name], provider) for q in questions}
         error = None
         return result
     except DecisionError as exc:
@@ -153,6 +262,35 @@ def _decide(text: str, questions: Sequence[DecisionQuestion]) -> dict[str, Decis
         raise
     finally:
         _log_call(provider, model, data, (time.monotonic() - started) * 1000, error)
+
+
+def _parse_response(
+    data: dict, questions: Sequence[DecisionQuestion], provider: str,
+) -> dict[str, DecisionAnswer]:
+    answers = data.get("answers")
+    if provider == "openai":
+        answers = _index_openai_answers(answers)
+    if not isinstance(answers, dict) or answers.keys() != {q.name for q in questions}:
+        raise DecisionError("Decisions response did not answer every requested question exactly once.")
+    return {q.name: _parse_answer(q, answers[q.name], provider) for q in questions}
+
+
+def _warm_ollama_host(
+    index: int, url: str, payload: dict[str, object], model: str, timeout: int,
+) -> DecisionWarmupResult:
+    started = time.monotonic()
+    data: dict = {}
+    error = "Decisions warm-up could not be completed."
+    try:
+        data = _request_ollama_host(url, payload, started + timeout)
+        _parse_response(data, (_WARMUP_QUESTION,), "ollama")
+        error = None
+    except DecisionError as exc:
+        error = str(exc)
+    finally:
+        duration_ms = (time.monotonic() - started) * 1000
+        _log_call("ollama", model, data, duration_ms, error, warmup_host_index=index)
+    return DecisionWarmupResult(index, error is None, duration_ms, error)
 
 
 def _reported_usage(data: dict, provider: str) -> dict[str, int] | None:
@@ -175,13 +313,16 @@ def _reported_usage(data: dict, provider: str) -> dict[str, int] | None:
     return usage or None
 
 
-def _log_call(provider: str, model: str, data: dict, duration_ms: float, error: str | None) -> None:
+def _log_call(
+    provider: str, model: str, data: dict, duration_ms: float, error: str | None,
+    *, warmup_host_index: int | None = None,
+) -> None:
     mode = get_active_config_mode()
     try:
         get_logger(mode).log_llm_call(
             provider=provider,
             model=model,
-            prompt_type="decisions",
+            prompt_type="decisions" if warmup_host_index is None else "decisions_warmup",
             messages=[],
             response_text="Decision response validated." if error is None else None,
             tool_call=None,
@@ -190,6 +331,7 @@ def _log_call(provider: str, model: str, data: dict, duration_ms: float, error: 
             duration_ms=duration_ms,
             mode=mode,
             error=error,
+            call_metadata={"host_index": warmup_host_index} if warmup_host_index is not None else None,
         )
     except OSError:
         # An unavailable log file must not change the caller's outcome.
@@ -254,17 +396,108 @@ def _encode_question(q: DecisionQuestion, provider: str) -> dict[str, object]:
     return question
 
 
-def _request_ollama(urls: Sequence[str], payload: dict[str, object], timeout: int) -> dict:
-    deadline = time.monotonic() + timeout
-    # A silent host should leave time for another daemon to answer.
-    socket_timeout = (min(3, timeout), timeout) if len(urls) > 1 else timeout
-    for index, url in enumerate(urls):
+def _request_ollama(
+    urls: Sequence[str], payload: dict[str, object], questions: Sequence[DecisionQuestion], timeout: int,
+) -> tuple[dict, dict[str, DecisionAnswer] | DecisionError]:
+    started = time.monotonic()
+    deadline = started + timeout
+    stagger = timeout / len(urls)
+    next_host = 0
+    next_launch = started
+    completed: SimpleQueue[Future[dict]] = SimpleQueue()
+    active: dict[Future[dict], SocketBudget] = {}
+    terminal: tuple[dict, DecisionError] | None = None
+    retryable: _DecisionHostUnavailable | None = None
+    try:
+        while active or (terminal is None and next_host < len(urls)):
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            can_launch = terminal is None and next_host < len(urls)
+            wake_at = next_launch if can_launch else deadline
+            try:
+                # Drain ready replies before launching a speculative attempt.
+                finished = completed.get(timeout=max(0, wake_at - now))
+            except Empty:
+                if not can_launch or time.monotonic() >= deadline:
+                    break
+                job, transport = _start_ollama_host(urls[next_host], payload, deadline)
+                active[job] = transport
+                job.add_done_callback(completed.put)
+                next_host += 1
+                next_launch = started + stagger * next_host
+                continue
+
+            if time.monotonic() >= deadline:
+                break
+            del active[finished]
+            data: dict = {}
+            try:
+                data = finished.result()
+                answers = _parse_response(data, questions, "ollama")
+            except _DecisionHostUnavailable as exc:
+                retryable = exc
+                next_launch = time.monotonic()
+            except DecisionError as exc:
+                # Halt new attempts, but a terminal error on one host must
+                # not discard a usable reply from an already active host.
+                if terminal is None:
+                    terminal = data, exc
+            else:
+                return data, answers
+        if terminal is not None:
+            return terminal
+        if not active and retryable is not None:
+            raise retryable
+        raise _DecisionHostUnavailable("ollama Decisions timed out.")
+    finally:
+        for transport in active.values():
+            transport.cancel()
+
+
+def _start_worker(run: Callable[[], _T], *, name: str) -> Future[_T]:
+    future: Future[_T] = Future()
+
+    def complete():
         try:
-            return _request("ollama", url, payload, socket_timeout, deadline=deadline)
-        except _DecisionHostUnavailable:
-            if index == len(urls) - 1 or time.monotonic() >= deadline:
-                raise
-    raise DecisionError("No Ollama decision hosts are configured.")
+            future.set_result(run())
+        except Exception as exc:
+            future.set_exception(exc)
+
+    Thread(target=copy_context().run, args=(complete,), name=name, daemon=True).start()
+    return future
+
+
+def _start_ollama_host(
+    url: str, payload: dict[str, object], deadline: float,
+) -> tuple[Future[dict], SocketBudget]:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _DecisionHostUnavailable("ollama Decisions timed out.")
+    transport = SocketBudget(deadline, clock=time.monotonic)
+
+    def send():
+        with closing(transport):
+            return _request(
+                "ollama", url, payload, (min(3, remaining), remaining),
+                deadline=deadline, requester=transport.request,
+            )
+
+    return _start_worker(send, name="decisions-ollama-http"), transport
+
+
+def _request_ollama_host(url: str, payload: dict[str, object], deadline: float) -> dict:
+    # Owned sockets can be closed on deadline, and the daemon-thread wait
+    # also bounds caller latency while the OS is resolving a hostname.
+    job, transport = _start_ollama_host(url, payload, deadline)
+    try:
+        data = job.result(timeout=max(0, deadline - time.monotonic()))
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        return data
+    except TimeoutError:
+        transport.cancel()
+        raise _DecisionHostUnavailable("ollama Decisions timed out.") from None
 
 
 def _ollama_endpoint(base: str, endpoint: str) -> str:
@@ -286,10 +519,11 @@ def _request(
     provider: str,
     endpoint: str,
     payload: dict[str, object],
-    timeout: int | tuple[int, int],
+    timeout: int | tuple[float, float],
     *,
     headers: dict[str, str] | None = None,
     deadline: float | None = None,
+    requester: Callable[..., Response] | None = None,
 ) -> dict:
     if deadline is None:
         deadline = time.monotonic() + (timeout[1] if isinstance(timeout, tuple) else timeout)
@@ -298,6 +532,7 @@ def _request(
             "POST", endpoint, json=payload, headers=headers or {}, timeout=timeout,
             proxy_policy="off" if provider == "ollama" else None,
             fallback_on_proxy_fail=False, allow_redirects=False, deadline=deadline,
+            requester=requester,
         ) as response:
             if provider == "ollama" and response.status_code in _OLLAMA_UNAVAILABLE_STATUS_CODES:
                 raise _DecisionHostUnavailable(f"{provider} Decisions returned HTTP {response.status_code}.")

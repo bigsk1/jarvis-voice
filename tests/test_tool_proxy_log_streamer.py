@@ -22,17 +22,22 @@ from jarvis_web_tool_proxy_test_server.services.log_streamer import LogStreamer
 class ToolProxyLogStreamerTests(unittest.TestCase):
     def test_decisions_usage_without_cost_is_labeled_unavailable(self):
         streamer = LogStreamer(lambda entry: None)
-        entry = streamer._parse_llm_entry(json.dumps({
-            "provider": "openai",
-            "model": "gpt-6-luna",
-            "prompt_type": "decisions",
-            "total_tokens": 120,
-            "cost_usd": None,
-        }), "llm")
+        for provider, model, prompt_type in (
+            ("openai", "gpt-6-luna", "decisions"),
+            ("ollama", "tev1:0.8b", "decisions_warmup"),
+        ):
+            with self.subTest(prompt_type=prompt_type):
+                entry = streamer._parse_llm_entry(json.dumps({
+                    "provider": provider,
+                    "model": model,
+                    "prompt_type": prompt_type,
+                    "total_tokens": 120,
+                    "cost_usd": None,
+                }), "llm")
 
-        self.assertIsNotNone(entry)
-        self.assertEqual(entry.title, "openai/gpt-6-luna → 120 tokens (cost unavailable)")
-        self.assertIsNone(entry.details["cost_usd"])
+                self.assertIsNotNone(entry)
+                self.assertEqual(entry.title, f"{provider}/{model} → 120 tokens (cost unavailable)")
+                self.assertIsNone(entry.details["cost_usd"])
 
     def test_tool_entry_exposes_proxy_route_details(self):
         streamer = LogStreamer(lambda entry: None)

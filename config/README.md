@@ -114,8 +114,9 @@ See also: [xAI provider guide](../docs/XAI_PROVIDER.md),
 ### Decisions and scheduled voice delivery
 
 The optional [Decisions API](../docs/DECISIONS.md) uses Ollama or OpenAI
-independently of the primary chat model. Scheduled tasks and reminders can
-also use the normal chat model's structured delivery options. Configure the
+independently of the primary chat model. Local Ollama Decisions can warm the
+model at startup and set how long the daemon retains it. Scheduled tasks and
+reminders can also use the normal chat model's structured delivery options. Configure the
 speaker names and Echo LAN playback as described in the
 [voice satellite guide](../docs/VOICE_SATELLITE.md).
 

@@ -35,7 +35,7 @@ class DecisionProviderCatalog(TypedDict):
 DECISION_MODEL_CATALOG: dict[str, DecisionProviderCatalog] = {
     "ollama": {
         "default": "tev1:0.8b",
-        "models": ("tev1:0.8b", "tev1:latest", "clef-flash:9b"),
+        "models": ("tev1:0.8b", "tev1:4b", "tev1:latest", "clef-flash:9b"),
         "endpoint": "/v1/systemone",
     },
     "openai": {

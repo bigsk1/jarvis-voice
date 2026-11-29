@@ -3,8 +3,10 @@
 Jarvis Web UI Launcher
 Run the web interface for Jarvis
 """
+import logging
 import os
 import sys
+import threading
 from pathlib import Path
 
 # Add paths
@@ -15,6 +17,34 @@ WEB_ROOT = JARVIS_ROOT / 'jarvis-web'
 # Add to path
 sys.path.insert(0, str(JARVIS_ROOT / 'lib'))
 sys.path.insert(0, str(WEB_ROOT))
+
+
+def _warm_decisions(mode: str) -> None:
+    logger = logging.getLogger(__name__)
+    try:
+        from decisions import warm_ollama_decisions
+
+        for result in warm_ollama_decisions(mode=mode):
+            if not result.success:
+                logger.warning("Ollama Decisions warm-up failed in %s mode on host #%d: %s",
+                               mode, result.host_index, result.error)
+    except Exception as exc:
+        logger.warning("Ollama Decisions warm-up failed in %s mode (%s)", mode, type(exc).__name__)
+
+
+def _start_decisions_warmup(mode: str) -> None:
+    try:
+        from decisions import decisions_warmup_enabled
+
+        if decisions_warmup_enabled(mode=mode):
+            threading.Thread(
+                target=_warm_decisions, args=(mode,), name=f"jarvis-decisions-warmup-{mode}", daemon=True,
+            ).start()
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "Could not start Ollama Decisions warm-up in %s mode (%s)", mode, type(exc).__name__,
+        )
+
 
 def main():
     # Defensive: keep logs streaming in real time even when stdout is a pipe/file
@@ -61,6 +91,8 @@ Examples:
     # Import and run the app
     try:
         from server.app import run_server
+
+        _start_decisions_warmup(mode)
         run_server(
             host=args.host,
             port=args.port,

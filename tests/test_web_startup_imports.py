@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 PROBE = r'''
 import importlib
+import os
 import runpy
 import sys
 from functools import lru_cache
@@ -20,6 +21,7 @@ root, scratch = Path(sys.argv[1]), Path(sys.argv[2])
 entrypoint = sys.argv[3]
 assert str(root) not in sys.path
 assert str(root / "lib") not in sys.path
+os.environ["JARVIS_OVERRIDE_JARVIS_DECISIONS_ENABLED"] = "false"
 
 # Execute the real launcher bootstrap; importing only ChatHandler would miss
 # the app's module-level route imports and coordinator construction.

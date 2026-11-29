@@ -240,7 +240,10 @@ class LogStreamer:
             )
             title = f"{display_identity} → {total_tokens} tokens"
             if cost_unknown and total_tokens:
-                if data.get('prompt_type') == 'decisions' and billing_mode != 'ollama_cloud_subscription':
+                if (
+                    data.get('prompt_type') in {'decisions', 'decisions_warmup'}
+                    and billing_mode != 'ollama_cloud_subscription'
+                ):
                     title += " (cost unavailable)"
                 else:
                     title += " (subscription)"

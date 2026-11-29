@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Warm the configured Ollama Decisions model once."""
+
+import argparse
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+from jarvis_mode import JarvisModeError, require_local_config, resolve_jarvis_mode  # noqa: E402
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("cloud", "local"), help="Jarvis mode (defaults to JARVIS_MODE or cloud)")
+    args = parser.parse_args(argv)
+    try:
+        mode = resolve_jarvis_mode(args.mode)
+        require_local_config(mode, ROOT)
+    except JarvisModeError as exc:
+        parser.error(str(exc))
+
+    try:
+        from decisions import DecisionError, warm_ollama_decisions
+    except ImportError:
+        print("Jarvis Decisions dependencies are unavailable. Use the Jarvis runtime Python.", file=sys.stderr)
+        return 2
+
+    try:
+        results = warm_ollama_decisions(mode=mode)
+    except DecisionError as exc:
+        print(f"Could not configure Ollama Decisions warm-up in {mode} mode: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"Ollama Decisions warm-up failed in {mode} mode ({type(exc).__name__}).", file=sys.stderr)
+        return 1
+
+    if not results:
+        print(f"Skipped Ollama Decisions warm-up in {mode} mode. Check Decisions enablement, provider and keep-alive.")
+        return 0
+
+    for result in results:
+        if result.success:
+            print(f"Warmed Ollama Decisions in {mode} mode on host #{result.host_index} ({result.duration_ms:.0f} ms).")
+        else:
+            print(f"Ollama Decisions warm-up failed in {mode} mode on host #{result.host_index}: {result.error}",
+                  file=sys.stderr)
+    return 0 if all(result.success for result in results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
