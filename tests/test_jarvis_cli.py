@@ -47,8 +47,11 @@ def runner(monkeypatch):
             self.progress_callback = callback
 
         def process(self, transcript, **kwargs):
+            from voice_delivery import export_voice_delivery_context
+
             observed['request'] = transcript
             observed['options'] = kwargs
+            observed['voice_delivery'] = export_voice_delivery_context()
             if observed.get('interrupt'):
                 raise KeyboardInterrupt
             if observed.get('exception'):
@@ -71,6 +74,17 @@ def test_default_outputs_only_human_answer_and_cleans_mcp(runner, capfd):
     assert output.out == 'Saved [report](stash://space/file).\n'
     assert output.err == ''
     assert observed['cleaned'] is True
+    assert observed['voice_delivery'] is None
+
+
+def test_voice_origin_scopes_the_original_utterance_to_execution(runner):
+    from voice_delivery import export_voice_delivery_context
+
+    run, observed, _ = runner
+    request = "In an hour check Bitcoin and tell me in the office."
+    assert run(["--json", "--request-source", "voice", "--voice-origin", "echo", request]) == 0
+    assert json.loads(observed['voice_delivery']) == {"origin": "echo", "request": request, "recent": []}
+    assert export_voice_delivery_context() is None
 
 
 @pytest.mark.parametrize('as_json', [False, True])

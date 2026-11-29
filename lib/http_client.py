@@ -326,7 +326,7 @@ def http_request(
     url: str,
     use_proxy: bool = True,
     fallback_on_proxy_fail: bool = True,
-    timeout: int = 15,
+    timeout: int | float | tuple[float, float] = 15,
     proxy_policy: str | None = None,
     route_metadata: dict | None = None,
     proxy_timeout: tuple[float, float] | None = None,

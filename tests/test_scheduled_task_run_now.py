@@ -85,13 +85,15 @@ def test_run_once_completion_leaves_task_disabled_without_next_run(tmp_path):
     next_run = manager.resolve_followup_next_run(task, manual_run_once=True)
     assert next_run is None
 
-    manager.release_lock_and_update(
-        task_id,
-        status="success",
-        next_run_at=next_run,
+    owner = "cloud:4242:session"
+    assert manager.acquire_lock(task_id, owner, scheduled_for=task["next_run_at"])
+    assert manager.finish_run(
+        task_id, manager.create_run(task_id), owner, status="success",
+        scheduled_for=task["next_run_at"], next_run_at=next_run,
     )
     final = manager.get_task(task_id)
     assert final["enabled"] == 0
+    assert final["lock_owner"] is None
     assert final["next_run_at"] is None
     assert final["last_status"] == "success"
 
@@ -116,7 +118,13 @@ def test_re_enable_after_run_once_recalculates_next_run(tmp_path):
     task_id = _insert_daily_task(manager)
     manager.cancel_task(task_id)
     manager.run_now(task_id)
-    manager.release_lock_and_update(task_id, status="success", next_run_at=None)
+    slot = manager.get_task(task_id)["next_run_at"]
+    owner = "cloud:4242:session"
+    assert manager.acquire_lock(task_id, owner, scheduled_for=slot)
+    assert manager.finish_run(
+        task_id, manager.create_run(task_id), owner, status="success",
+        scheduled_for=slot, next_run_at=None,
+    )
 
     assert manager.update_task(task_id, enabled=True)
     task = manager.get_task(task_id)

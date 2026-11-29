@@ -3364,17 +3364,21 @@ def _reminder_followup_receipt(reminder_id=135):
 
 
 def test_reminder_followup_keeps_saved_times_provenance_and_subject():
-    receipt = _reminder_followup_receipt()
+    receipt = {**_reminder_followup_receipt(), "voice_delivery": "office_echo", "voice_delivery_conflict": True}
     arguments = {"title": "Update firewall", "description": "Deny the requested host.",
-                 "when": "Monday at 5pm", "schedule": receipt["requested_schedule"]}
+                 "when": "Monday at 5pm", "schedule": receipt["requested_schedule"],
+                 "delivery": {"mode": "speaker", "speaker": "Kitchen"}}
     compact = followup.extract_followup_data({
         "create_reminder": receipt,
-        "_tool_trace": [{"tool": "create_reminder", "ok": True, "arguments": arguments}],
+        "_tool_trace": [{"tool": "create_reminder", "ok": True, "arguments": {
+            **arguments, "delivery": {**arguments["delivery"], "token": "PRIVATE_SENTINEL"},
+        }}],
     })["create_reminder"]
 
     for field in ("reminder_id", "trigger_time", "trigger_time_local", "formatted_time",
                   "recurring", "gcal_synced", "duplicate_suppressed", "schedule_reference_time",
-                  "schedule_timezone", "requested_when", "requested_schedule"):
+                  "schedule_timezone", "requested_when", "requested_schedule", "voice_delivery",
+                  "voice_delivery_conflict"):
         assert compact[field] == receipt[field]
     assert compact["request"] == arguments
 
@@ -3402,6 +3406,8 @@ def test_reminder_followup_keeps_missing_request_warning_with_actual_receipt():
 @pytest.mark.parametrize("max_candidates", [2, 5, 12])
 def test_bounded_reminder_followup_keeps_all_ids_with_sampled_occurrence_details(max_candidates):
     rows = [_reminder_followup_receipt(index) for index in range(1, 367)]
+    rows[0]["voice_delivery"] = "silent"
+    rows[-1]["voice_delivery"] = "kitchen_echo"
     payload = {
         "reminders": rows, "reminders_total": 366, "reminders_created": 366,
         "newly_created_count": 365, "reminders_reused": 1, "gcal_synced_count": 365,
@@ -3419,6 +3425,9 @@ def test_bounded_reminder_followup_keeps_all_ids_with_sampled_occurrence_details
     assert compact["reminders_truncated"] is True
     assert compact["first_reminder"]["reminder_id"] == 1
     assert compact["last_reminder"]["reminder_id"] == 366
+    assert compact["reminders"][0]["voice_delivery"] == "silent"
+    assert compact["first_reminder"]["voice_delivery"] == "silent"
+    assert compact["last_reminder"]["voice_delivery"] == "kitchen_echo"
     assert compact["newly_created_count"] == 365
     assert compact["reminders_reused"] == 1
     assert compact["gcal_synced_count"] == 365
@@ -3531,3 +3540,63 @@ def test_reminder_id_and_repeated_receipt_overflow_is_explicit_and_bounded():
     assert len(compact["results"]) == 3
     assert "list_reminders" in compact["followup_note"]
     assert len(json.dumps(compact, allow_nan=False)) <= 8000
+
+
+def test_scheduled_task_followup_keeps_saved_destination_with_its_own_request():
+    receipts = [
+        {"task_id": 17, "voice_delivery": "office_echo"},
+        {"task_id": 18, "voice_delivery": "silent"},
+    ]
+    trace = [
+        {"tool": "schedule_task", "ok": True, "arguments": {
+            "action": "create", "delivery": {"mode": "speaker", "speaker": "Office"},
+            "metadata": {"private": "PRIVATE_SENTINEL"},
+        }},
+        {"tool": "schedule_task", "ok": True, "arguments": {
+            "action": "update", "task_id": 18, "delivery": {"mode": "silent", "speaker": "PRIVATE_SENTINEL"},
+        }},
+    ]
+    compact = followup.extract_followup_data({"schedule_task": receipts, "_tool_trace": trace})["schedule_task"]
+    assert compact["results"] == [
+        {**receipts[0], "request": {"action": "create", "delivery": {"mode": "speaker", "speaker": "Office"}}},
+        {**receipts[1], "request": {"action": "update", "task_id": 18, "delivery": {"mode": "silent"}}},
+    ]
+    partial = followup.extract_followup_data({"schedule_task": receipts, "_tool_trace": trace[1:]})["schedule_task"]
+    assert partial["results"] == receipts
+
+
+def test_scheduled_task_list_and_run_now_project_only_saved_delivery_from_metadata():
+    history = {"last_result_summary": "Backup completed", "last_error": "Old timeout",
+               "last_run_at": "2026-11-20T17:00:00Z"}
+    tasks = [
+        {"id": 17, "name": "Daily check", **history,
+         "metadata": '{"voice_delivery":"office_echo","private":"PRIVATE_SENTINEL"}'},
+        {"id": 18, "voice_delivery": "/PRIVATE_SENTINEL", "metadata": {"voice_delivery": {"private": "PRIVATE_SENTINEL"}}},
+    ]
+    listed = followup.extract_followup_data({"schedule_task": {
+        "tasks": tasks, "count": 2, "metadata": '{"private":"PRIVATE_SENTINEL"}',
+    }})["schedule_task"]
+    assert listed["candidate_source"] == "tasks"
+    assert listed["candidates"] == [
+        {"id": 17, "name": "Daily check", **history, "voice_delivery": "office_echo"}, {"id": 18},
+    ]
+    assert "PRIVATE_SENTINEL" not in json.dumps(listed)
+    queued = followup.extract_followup_data({
+        "schedule_task": {"task_id": 17, "task": tasks[0], "queued": True, **history},
+    })["schedule_task"]
+    assert queued == {"task_id": 17, "queued": True, **history, "voice_delivery": "office_echo"}
+
+
+@pytest.mark.parametrize("tool_name", ["create_reminder", "schedule_task"])
+def test_scheduling_failure_uses_structured_delivery_without_stringified_private_fields(tool_name):
+    error = {"tool_failed": tool_name, "message": "Which speaker?", "tool_args": {
+        "delivery": "{'token': 'PRIVATE_SENTINEL'}", "metadata": "{'private': 'PRIVATE_SENTINEL'}",
+    }}
+    trace = [{"tool": tool_name, "ok": False, "arguments": {
+        "delivery": {"mode": "speaker", "speaker": "Upstairs", "token": "PRIVATE_SENTINEL"},
+        "metadata": {"private": "PRIVATE_SENTINEL"},
+    }}]
+    compact = followup.extract_followup_data({"_error": error, "_tool_trace": trace})["error"]
+    assert compact["tool_args"] == {"delivery": {"mode": "speaker", "speaker": "Upstairs"}}
+    legacy = followup.extract_followup_data({"_error": error})["error"]
+    assert "tool_args" not in legacy

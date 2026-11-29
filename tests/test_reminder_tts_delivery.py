@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Regression tests for reminder and alert TTS delivery accounting."""
 
+import json
 import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -23,7 +25,9 @@ CREATE TABLE reminders (
     triggered_at TEXT,
     spoken INTEGER DEFAULT 0,
     spoken_at TEXT,
-    recurrence_rule TEXT
+    recurrence_rule TEXT,
+    metadata TEXT,
+    callback_url TEXT
 )
 """
 
@@ -58,6 +62,82 @@ def test_speak_reminder_reports_script_success(tmp_path, monkeypatch):
     )
 
     assert ok is True
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_saved_speaker_routes_reminder_without_default_playback(tmp_path, monkeypatch, ok):
+    delivery = Mock(side_effect=None if ok else reminder_scheduler.VoiceDeliveryError("Speaker is unavailable."))
+    local_playback = Mock()
+    monkeypatch.setattr(reminder_scheduler, "speak_delivered_result", delivery)
+    monkeypatch.setattr(reminder_scheduler.subprocess, "run", local_playback)
+
+    result = reminder_scheduler.speak_reminder(
+        {"id": 8, "title": "Check backup", "metadata": '{"voice_delivery":"kitchen_echo"}'},
+        "cloud",
+        tmp_path,
+    )
+
+    assert result is ok
+    delivery.assert_called_once_with("kitchen_echo", "Boss, reminder: Check backup", "cloud")
+    local_playback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("destination", "recurrence", "status", "next_trigger"),
+    [
+        ("silent", None, "triggered", "2026-07-10T12:00:00"),
+        ("silent", "DAILY", "scheduled", "2026-07-13T12:00:00"),
+        ("kitchen_echo", None, "triggered", "2026-07-10T12:00:00"),
+        ("kitchen_echo", "DAILY", "scheduled", "2026-07-13T12:00:00"),
+        ("native", "DAILY", "triggered", "2026-07-10T12:00:00"),
+    ],
+)
+def test_scheduler_records_unspoken_occurrence_and_preserves_echo_recurrence(
+    tmp_path, monkeypatch, destination, recurrence, status, next_trigger,
+):
+    db_path = str(tmp_path / "reminders.db")
+    original_trigger = "2026-07-10T12:00:00"
+    callback_url = "https://example.test/callback"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(REMINDERS_SCHEMA)
+        conn.execute(
+            "INSERT INTO reminders "
+            "(title, trigger_time, recurrence_rule, metadata, callback_url, spoken, spoken_at) "
+            "VALUES ('Check backup', ?, ?, ?, ?, 1, '2026-07-09T12:00:00')",
+            (original_trigger, recurrence, json.dumps({"voice_delivery": destination}), callback_url),
+        )
+    fixed_now = datetime(2026, 7, 12, 18, tzinfo=timezone.utc)
+    logger = Mock()
+    delivery = Mock(side_effect=reminder_scheduler.VoiceDeliveryError("Speaker is unavailable."))
+    local_playback = Mock()
+    callback = Mock(return_value=True)
+    monkeypatch.setattr(reminder_scheduler, "load_config", lambda: None)
+    monkeypatch.setattr(reminder_scheduler, "get_active_config_mode", lambda: "local")
+    monkeypatch.setattr(reminder_scheduler, "get_app_timezone", lambda: timezone.utc)
+    monkeypatch.setattr(reminder_scheduler, "now_utc", lambda: fixed_now)
+    monkeypatch.setattr(reminder_scheduler, "MemoryDB", lambda: SimpleNamespace(db_path=db_path))
+    monkeypatch.setattr(reminder_scheduler, "ServiceLogger", lambda _name: logger)
+    monkeypatch.setattr(reminder_scheduler, "speak_delivered_result", delivery)
+    monkeypatch.setattr(reminder_scheduler.subprocess, "run", local_playback)
+    monkeypatch.setattr(reminder_scheduler, "call_callback_url", callback)
+    monkeypatch.setattr(reminder_scheduler.time, "sleep", Mock(side_effect=KeyboardInterrupt))
+
+    reminder_scheduler.main()
+
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute("SELECT status, trigger_time, spoken, spoken_at, triggered_at FROM reminders").fetchone()
+    assert row == (status, next_trigger, 0, None, fixed_now.isoformat())
+    local_playback.assert_not_called()
+    callback.assert_called_once_with(callback_url)
+    if destination == "silent":
+        delivery.assert_not_called()
+        logger.log_error.assert_not_called()
+    else:
+        delivery.assert_called_once()
+        assert delivery.call_args.args[0] == destination
+        logger.log_error.assert_called_once()
+    assert logger.log_action.call_args.kwargs["success"] is (destination == "silent")
+    assert logger.log_action.call_args.args[1]["voice_delivery"] == destination
 
 
 def test_failed_reminder_speech_marks_triggered_but_unspoken(tmp_path):
@@ -233,8 +313,16 @@ def test_overdue_weekly_reminder_fast_forwards_to_next_future_occurrence(
     assert row == ("scheduled", "2026-08-13T22:00:00", 1)
 
 
+@pytest.mark.parametrize(
+    ("spoken", "saved_status", "saved_trigger"),
+    [
+        (True, "canceled", "2026-08-06T22:00:00+00:00"),
+        (False, "canceled", "2026-08-06T22:00:00+00:00"),
+        (False, "scheduled", "2026-08-15T22:00:00+00:00"),
+    ],
+)
 def test_recurring_reschedule_does_not_overwrite_state_changed_during_playback(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, spoken, saved_status, saved_trigger,
 ):
     db_path = tmp_path / "reminders.db"
     original_trigger = "2026-08-06T22:00:00+00:00"
@@ -243,9 +331,9 @@ def test_recurring_reschedule_does_not_overwrite_state_changed_during_playback(
     conn.execute(
         """
         INSERT INTO reminders (id, title, trigger_time, status, recurrence_rule)
-        VALUES (1, 'Take medication', ?, 'canceled', 'WEEKLY:3')
+        VALUES (1, 'Take medication', ?, ?, 'WEEKLY:3')
         """,
-        (original_trigger,),
+        (saved_trigger, saved_status),
     )
     conn.commit()
     conn.close()
@@ -261,7 +349,8 @@ def test_recurring_reschedule_does_not_overwrite_state_changed_during_playback(
         1,
         recurrence_rule="WEEKLY:3",
         current_trigger=original_trigger,
-        spoken=True,
+        spoken=spoken,
+        advance_if_unspoken=not spoken,
     )
 
     conn = sqlite3.connect(db_path)
@@ -271,7 +360,7 @@ def test_recurring_reschedule_does_not_overwrite_state_changed_during_playback(
     conn.close()
 
     assert updated is False
-    assert row == ("canceled", original_trigger, 0)
+    assert row == (saved_status, saved_trigger, 0)
 
 
 def test_speak_follow_up_reports_script_failure(tmp_path, monkeypatch):

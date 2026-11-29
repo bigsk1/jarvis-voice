@@ -12,6 +12,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'api'))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'lib'))
 
+from voice_delivery import (
+    VoiceDeliveryError,
+    describe_voice_delivery,
+    resolve_voice_delivery,
+    stored_voice_delivery,
+)
+
 from api.managers.scheduled_task_manager import ScheduledTaskManager
 
 
@@ -23,6 +30,14 @@ def _summarize_task(task: dict) -> str:
     else:
         target = payload.get('query', '')[:80]
     return f"[{task['id']}] {task['name']} ({task['task_type']}) -> {target} | next: {task.get('next_run_at') or 'n/a'} | {summary}"
+
+
+def _delivery_metadata(metadata: dict | None, destination: str | None) -> dict:
+    result = dict(metadata or {})
+    result.pop('voice_delivery', None)
+    if destination is not None:
+        result['voice_delivery'] = destination
+    return result
 
 
 def main():
@@ -41,6 +56,7 @@ def main():
             if not name or not task_type or not when:
                 raise ValueError("create requires name, task_type, and when")
 
+            destination = resolve_voice_delivery(args.get('delivery'))
             task_id = manager.create_task(
                 name=name,
                 task_type=task_type,
@@ -53,11 +69,16 @@ def main():
                 allow_overlap=args.get('allow_overlap', False),
                 max_retries=args.get('max_retries', 1),
                 timeout_seconds=args.get('timeout_seconds', 300),
-                metadata=args.get('metadata'),
+                metadata=_delivery_metadata(args.get('metadata'), destination),
             )
             task = manager.get_task(task_id)
             speech = f"Scheduled task created: {task['name']}. Next run {task.get('next_run_at')}."
-            print(json.dumps({"ok": True, "speech": speech, "data": {"task": task, "task_id": task_id}}))
+            if destination is not None:
+                speech += f" It will run {describe_voice_delivery(destination)}."
+            print(json.dumps({
+                "ok": True, "speech": speech,
+                "data": {"task": task, "task_id": task_id, "voice_delivery": destination},
+            }))
             return
 
         if action == 'list':
@@ -83,15 +104,30 @@ def main():
                 'name', 'query', 'workflow_id', 'when', 'timezone', 'mode',
                 'enabled', 'allow_overlap', 'max_retries', 'timeout_seconds', 'metadata'
             } and v is not None}
+            if args.get('delivery') is not None or 'metadata' in updates:
+                current = manager.get_task(int(task_id))
+                if current is not None:
+                    metadata = updates.get('metadata')
+                    if args.get('delivery') is not None:
+                        destination = resolve_voice_delivery(args['delivery'])
+                        if metadata is None:
+                            metadata = json.loads(current.get('metadata') or '{}')
+                    else:
+                        destination = stored_voice_delivery(current.get('metadata'))
+                    updates['metadata'] = _delivery_metadata(metadata, destination)
             ok = manager.update_task(int(task_id), **updates)
             if not ok:
                 print(json.dumps({"ok": False, "speech": f"Scheduled task {task_id} not found.", "error": "not_found"}))
                 sys.exit(1)
             task = manager.get_task(int(task_id))
+            destination = stored_voice_delivery(task.get('metadata'))
+            speech = f"Scheduled task {task_id} updated."
+            if args.get('delivery') is not None and destination is not None:
+                speech += f" It will run {describe_voice_delivery(destination)}."
             print(json.dumps({
                 "ok": True,
-                "speech": f"Scheduled task {task_id} updated.",
-                "data": {"task": task, "task_id": int(task_id)}
+                "speech": speech,
+                "data": {"task": task, "task_id": int(task_id), "voice_delivery": destination}
             }))
             return
 
@@ -156,6 +192,13 @@ def main():
 
         raise ValueError("action must be one of: create, list, update, cancel, delete, run_now, list_runs")
 
+    except VoiceDeliveryError as exc:
+        print(json.dumps({
+            "ok": False, "speech": str(exc), "error": str(exc),
+            "error_code": "invalid_voice_delivery", "retry_safe": False,
+            "data": {"needs_clarification": True},
+        }))
+        sys.exit(1)
     except Exception as e:
         print(json.dumps({
             "ok": False,

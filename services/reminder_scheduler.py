@@ -6,21 +6,19 @@ Checks for reminders that are due and triggers them.
 Checks every 60 seconds for reminders with trigger_time <= now.
 """
 
-import sys
-import time
 import sqlite3
 import subprocess
-from pathlib import Path
+import sys
+import time
 from datetime import datetime
-from typing import List, Dict, Any
+from pathlib import Path
+from typing import Any, Dict, List
 
 # Add lib to path
 sys.path.insert(0, str(Path(__file__).parent.parent / 'lib'))
-from config_loader import load_config, get_config_value, get_active_config_mode
+from config_loader import get_active_config_mode, get_config_value, load_config
 from memory_db import MemoryDB
 from service_logger import ServiceLogger
-from tts_normalizer import normalize_tts_text
-from tts_style_tags import configured_speech_tag_options
 from time_utils import (
     add_days_local,
     add_months_local,
@@ -29,6 +27,15 @@ from time_utils import (
     now_utc,
     parse_utc_timestamp,
     replace_day_safe,
+)
+from tts_normalizer import normalize_tts_text
+from tts_style_tags import configured_speech_tag_options
+from voice_delivery import (
+    NATIVE_SPEAKER,
+    SILENT,
+    VoiceDeliveryError,
+    speak_delivered_result,
+    stored_voice_delivery,
 )
 
 
@@ -114,7 +121,10 @@ def _parse_recurrence_rule(recurrence_rule: str | None) -> tuple[str, int | None
 
 
 def speak_reminder(reminder: Dict[str, Any], mode: str, project_root: Path) -> bool:
-    """Speak reminder via TTS."""
+    """Return whether the reminder played on its saved speaker or the default output."""
+    destination = stored_voice_delivery(reminder.get('metadata'))
+    if destination == SILENT:
+        return False
     title = reminder.get('title', 'Reminder')
     description = reminder.get('description', '')
     recurrence_rule = reminder.get('recurrence_rule')
@@ -139,7 +149,15 @@ def speak_reminder(reminder: Dict[str, Any], mode: str, project_root: Path) -> b
             day = parsed_recurrence[1]
             message += f". This is a monthly reminder, rescheduled for the {day}th of next month."
     
-    # Use appropriate TTS script
+    if destination is not None:
+        try:
+            speak_delivered_result(destination, message, mode)
+        except VoiceDeliveryError as error:
+            print(f"Warning: TTS failed for reminder {reminder['id']}: {error}", file=sys.stderr)
+            return False
+        return True
+
+    # Use appropriate TTS script for reminders without a saved voice destination.
     if mode == 'local':
         say_script = project_root / 'bin' / 'say-local.sh'
     else:
@@ -229,6 +247,8 @@ def mark_reminder_triggered(
     recurrence_rule: str = None,
     current_trigger: str = None,
     spoken: bool = True,
+    *,
+    advance_if_unspoken: bool = False,
 ) -> bool:
     """Mark or reschedule a due reminder if its scheduled state is unchanged."""
     def _update():
@@ -240,9 +260,9 @@ def mark_reminder_triggered(
         now = current_time.isoformat()
         
         spoken_value = 1 if spoken else 0
-        spoken_at = now if spoken else None
+        spoken_at = now if spoken_value else None
 
-        if recurrence_rule and spoken:
+        if recurrence_rule and (spoken or advance_if_unspoken):
             # Skip missed intervals and reschedule at the first future occurrence.
             next_trigger = calculate_next_occurrence(
                 current_trigger,
@@ -256,7 +276,7 @@ def mark_reminder_triggered(
                     SET status = 'scheduled',
                         trigger_time = ?,
                         triggered_at = ?,
-                        spoken = 1,
+                        spoken = ?,
                         spoken_at = ?
                     WHERE id = ?
                       AND status = 'scheduled'
@@ -264,6 +284,7 @@ def mark_reminder_triggered(
                 """, (
                     next_trigger,
                     now,
+                    spoken_value,
                     spoken_at,
                     reminder_id,
                     current_trigger,
@@ -275,22 +296,21 @@ def mark_reminder_triggered(
                     UPDATE reminders
                     SET status = 'triggered',
                         triggered_at = ?,
-                        spoken = 1,
+                        spoken = ?,
                         spoken_at = ?
                     WHERE id = ?
                       AND status = 'scheduled'
                       AND (? IS NULL OR trigger_time = ?)
                 """, (
                     now,
+                    spoken_value,
                     spoken_at,
                     reminder_id,
                     current_trigger,
                     current_trigger,
                 ))
         else:
-            # One-time reminder, or recurring reminder whose speech failed.
-            # Keep failed speech visible as triggered + spoken=0 instead of
-            # silently advancing recurrence and pretending audio played.
+            # One-time reminder or a native delivery failure that stops recurrence.
             cursor.execute("""
                 UPDATE reminders
                 SET status = 'triggered',
@@ -382,20 +402,22 @@ def main():
                         print(f"    Scheduled for: {trigger_time}")
                         
                         try:
-                            # Speak reminder
-                            speech_ok = speak_reminder(reminder, mode, project_root)
+                            destination = stored_voice_delivery(reminder.get('metadata'))
+                            silent = destination == SILENT
+                            speech_ok = not silent and speak_reminder(reminder, mode, project_root)
                             
-                            # Mark as triggered or reschedule if recurring
+                            # An unavailable Echo must not stop future reminders.
                             state_updated = mark_reminder_triggered(
                                 db_path, 
                                 reminder_id,
                                 recurrence_rule=reminder.get('recurrence_rule'),
                                 current_trigger=reminder['trigger_time'],
-                                spoken=speech_ok
+                                spoken=speech_ok,
+                                advance_if_unspoken=destination not in (None, NATIVE_SPEAKER),
                             )
                             if not state_updated:
                                 print(
-                                    f"    State changed while reminder {reminder_id} was playing; "
+                                    f"    State changed while handling reminder {reminder_id}; "
                                     "leaving the newer state unchanged"
                                 )
                                 logger.log_action("preserve_reminder_state", {
@@ -404,8 +426,8 @@ def main():
                                     "trigger_time": trigger_time,
                                 })
                                 continue
-                            if not speech_ok:
-                                print(f"    TTS failed; reminder {reminder_id} marked triggered but unspoken")
+                            if not (speech_ok or silent):
+                                print(f"    TTS failed; recorded reminder {reminder_id} as unspoken")
                                 logger.log_error(f"TTS failed for reminder {reminder_id}; marked unspoken", {
                                     "reminder_id": reminder_id,
                                     "title": title,
@@ -419,7 +441,8 @@ def main():
                                 "trigger_time": trigger_time,
                                 "recurrence_rule": reminder.get('recurrence_rule'),
                                 "spoken": speech_ok,
-                            }, success=speech_ok)
+                                **({"voice_delivery": destination} if destination is not None else {}),
+                            }, success=speech_ok or silent)
                             
                             # Call callback if provided
                             if callback_url:

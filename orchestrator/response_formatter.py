@@ -20,6 +20,9 @@ from user_profile import append_user_profile_card_to_prompt
 from tts_style_tags import tts_style_tags_enabled, tts_style_tags_instruction
 
 
+MULTI_TURN_RESPONSE_EXCERPT_CHARS = 1200
+
+
 class ResponseFormatter:
     """Owns final-response shaping for casual/auto/multi-turn speech output."""
 
@@ -224,7 +227,7 @@ Your condensed response:"""
 Tools executed: {', '.join(tools_used)}
 
 LLM's detailed answer (USE NAMES FROM HERE):
-{llm_response[:1200]}
+{llm_response[:MULTI_TURN_RESPONSE_EXCERPT_CHARS]}
 
 Raw tool data (backup for numbers/details):
 {json.dumps(accumulated_data, indent=2)[:max_chars]}

@@ -62,7 +62,35 @@ wake listener. It prints a `Satellite ready` line with the addresses in use.
 Only this host and the addresses in `JARVIS_SATELLITE_ALLOWED_IPS` are served.
 The speech protocol has no key of its own, so that list is what keeps other
 devices on the network from using your speech providers. The chat endpoint also
-requires the key. If the host runs a firewall, allow the two ports from the Echo.
+requires the key.
+
+## Firewall rules
+
+Allow these TCP connections between the Echo's fixed address and the Jarvis
+host's LAN address (`JARVIS_SATELLITE_HOST`). Use the configured port if you
+changed a default.
+
+| Feature | Source | Destination | Destination port |
+| --- | --- | --- | --- |
+| Wake word chat | Echo | Jarvis host | `8879` |
+| Wake word speech (STT and TTS) | Echo | Jarvis host | `10300` |
+| Scheduled Echo playback command | Jarvis host | Echo | `6053` |
+| Scheduled Echo audio fetch | Echo | Jarvis host | `10401` |
+
+On UniFi, allow each required direction across VLANs before the applicable deny
+rule. The Echo can stay blocked from the internet. The last two rules are
+required only for scheduled results and reminders that speak on the Echo.
+
+On the Jarvis host, allow incoming TCP `8879`, `10300`, and, for scheduled
+playback, `10401` from the Echo address in UFW. For example, replace these
+documentation addresses with the Echo and Jarvis host addresses:
+
+```bash
+sudo ufw allow in proto tcp from 192.0.2.7 to 198.51.100.8 port 10401
+```
+
+TCP `6053` is on the Echo. If UFW also restricts outbound traffic from Jarvis,
+allow outgoing TCP `6053` to the Echo address.
 
 ## Point the Echo at Jarvis
 
@@ -81,20 +109,53 @@ Voice assistant**:
 Set the wake word to **Hey Jarvis** on the device (swipe down, **Sound**,
 **Wake word**).
 
+## Scheduled voice delivery
+
+Register each Echo in the mode env to send scheduled results and reminders
+back to the same device. The object key is a stable speaker ID. The name
+is what you can say to choose that speaker. `key_file` is the installer
+backup's ESPHome encryption key file.
+
+`JARVIS_NATIVE_SPEAKER_NAME` is a spoken room or speaker name. Blank uses
+`office`. `OUT_DEV` still selects the hardware for native playback.
+
+```bash
+JARVIS_NATIVE_SPEAKER_NAME=office
+JARVIS_ECHO_SPEAKERS='{"living_room":{"name":"living room","address":"192.0.2.7","key_file":"/path/to/home-assistant.key"}}'
+JARVIS_VOICE_ANNOUNCEMENT_PORT=10401
+```
+
+In this example, a reminder requested on the Echo plays on that Echo. An Echo
+that can use voice chat without a speaker registration defaults to the host
+speaker for scheduled speech. Asking to hear a result in the office selects the
+host's speaker. Saying "no speech" keeps the completed result in run history
+or its normal artifact destination.
+[Decisions](DECISIONS.md) can assist with interpreting delivery requests when
+enabled.
+
+Echo playback uses the device's encrypted ESPHome connection. Follow the
+[firewall rules](#firewall-rules) for the playback command and audio fetch.
+Jarvis opens the audio listener for a single fetch and closes it afterward.
+Run the scheduler on the host that owns the configured LAN address. An audio
+fetch confirms delivery to the device.
+
+If the Echo misses a recurring reminder, Jarvis records that occurrence as
+unspoken and keeps the next occurrence scheduled.
+
 ## Limits
 
-- Jarvis answers every request with its own tools. The Echo's built-in timers,
-  alarms, and voice volume control are not used, because TECHO5 runs those only
-  when its chat model asks for them. A timer or reminder set by voice is a
-  Jarvis reminder and is announced where Jarvis announces reminders.
-- The Echo speaks only in reply to a request. Jarvis cannot start speech on it,
-  and spoken progress updates are off for satellite turns.
+- Jarvis answers every request with its own tools. A timer or reminder set by
+  voice is a Jarvis reminder and uses the saved speaker. TECHO5's built-in
+  timers, alarms, and voice volume control require its chat model to call them.
+- The Echo can play scheduled results and reminders when its announcement
+  destination is configured. Spoken progress updates are off for satellite turns.
 - TECHO5 waits up to 60 seconds on the chat request. The bridge sends the
   completed answer while Jarvis finishes cleaning up its MCP connections.
-  If the answer is still pending at 55 seconds, the bridge tells the Echo it
-  could not confirm the request. The turn can finish on the host without
-  sending a second reply. Check the result before repeating a request that
-  changes something.
+  If the answer is still pending at 55 seconds, the Echo asks whether to check
+  again while the original turn continues. Say **yes** or ask **check my last
+  request** later. Each Echo can retrieve its most recent delayed reply from
+  bridge memory until another delayed turn replaces it or the bridge restarts.
+  Checking never runs the original request again.
 - A request and its reply are limited to about 90 seconds of recording and
   about two and a half minutes of speech.
 - The wake listener on the host and the Echo do not coordinate. If both hear
@@ -110,9 +171,9 @@ On the Jarvis host, follow satellite requests from the repository directory with
 listener's terminal or tmux pane. The file rotates at 1 MiB and keeps two older
 files. An entry includes the operation, mode, source and destination addresses
 and ports, outcome, duration, UTC timestamp, and HTTP status for chat. Chat
-outcomes distinguish `timeout`, `worker_error`, and `invalid_reply` so a slow
-turn and an invalid or failed result are visible separately. API keys, headers,
-text, and audio are excluded.
+outcomes distinguish `timeout` when the Echo's reply window expires, `pending`
+when a status check is still waiting, `worker_error`, and `invalid_reply`.
+API keys, headers, text, and audio are excluded.
 
 To compare a UniFi event with the bridge log, match the source port and
 destination port around the event time. Each entry is written when the bridge

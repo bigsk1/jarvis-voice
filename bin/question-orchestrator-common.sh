@@ -41,7 +41,10 @@ run_native_questions() {
     local timestamp mic_wav transcript_file transcript control_phrase
     local result result_fd error_log speech normalized_speech ok spoken_question
     local history='[]'
-    local -a history_options=()
+    local -a history_options=() voice_options=()
+    if [ "$wake_session" = true ]; then
+        voice_options=(--voice-origin native)
+    fi
     local followup=0
     local max_followups=2
     timestamp=$(date +"%Y-%m-%d-%H%M%S")
@@ -91,7 +94,7 @@ run_native_questions() {
         echo "🧠 Processing with orchestrator..."
         exec {result_fd}< <(exec python3 "$PROJECT_ROOT/orchestrator/orchestrator_v2.py" \
             --json --voice-progress --request-source voice --reply-before-cleanup \
-            "${history_options[@]}" "$MODE" -- "$transcript" <<<"$history" 2>"$error_log")
+            "${voice_options[@]}" "${history_options[@]}" "$MODE" -- "$transcript" <<<"$history" 2>"$error_log")
         NATIVE_ORCHESTRATOR_PIDS+=("$!")
         IFS= read -r result <&"$result_fd" || true
         exec {result_fd}<&-
@@ -123,7 +126,15 @@ run_native_questions() {
         echo "   Your question text : $transcript_file"
         echo "   Your question audio: $mic_wav"
 
-        [ "$ok" = "true" ] || return 1
+        if [ "$ok" != "true" ]; then
+            # A rejected delivery request can be clarified in the wake session.
+            if [ "$wake_session" != true ] || ! jq -e '
+                .error_code == "invalid_voice_delivery" and
+                .completion == "rejected" and .retry_safe == false
+            ' >/dev/null <<<"$result"; then
+                return 1
+            fi
+        fi
         if [[ "$wake_session" != true || "$followup_seconds" == 0 ||
               -n "${JARVIS_TTS_OUTPUT_FILE:-}" || "$normalized_speech" != *"?"* ]] ||
             (( followup >= max_followups )); then

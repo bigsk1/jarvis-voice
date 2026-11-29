@@ -4,6 +4,7 @@
 import json
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -139,8 +140,11 @@ def test_workflow_task_creation_rejects_unavailable_workflow(tmp_path, monkeypat
         )
 
 
-def test_runner_prefixes_workflow_input_with_trigger(monkeypatch):
+@pytest.mark.parametrize("destination", [None, "silent", "native"])
+def test_runner_prefixes_workflow_input_with_trigger(monkeypatch, destination):
     observed = {}
+    reply = "The report is ready. It includes several new research links."
+    monkeypatch.setenv("JARVIS_OVERRIDE_JARVIS_WAKE_MULTI_TURN_WORD_LIMIT", "5")
 
     class FakeWorkflowLoader:
         def __init__(self, explicit_only=True):
@@ -166,7 +170,7 @@ def test_runner_prefixes_workflow_input_with_trigger(monkeypatch):
         def execute(self, workflow, transcript):
             observed["workflow_id"] = workflow["id"]
             observed["transcript"] = transcript
-            return {"ok": True}
+            return {"ok": True, "speech": reply}
 
     shared_registry = SimpleNamespace(list_tools=lambda: ["get_time"])
     modules = {
@@ -180,17 +184,91 @@ def test_runner_prefixes_workflow_input_with_trigger(monkeypatch):
     monkeypatch.setitem(sys.modules, "pipeline_executor", modules["pipeline_executor"])
     monkeypatch.setitem(sys.modules, "tool_schema", modules["tool_schema"])
 
-    result = scheduled_task_runner._run_workflow_task(
-        "cloud",
-        "deep_dive",
-        "https://example.com/product",
-    )
+    payload = {"query": "https://example.com/product"}
+    task = {"id": 17, "name": "Deep dive", "mode": "cloud", "task_type": "workflow",
+            "task_target": "deep_dive", "task_payload": json.dumps(payload),
+            "metadata": {"voice_delivery": destination}}
+    result = scheduled_task_runner._execute_scheduled_task(task, payload)
 
     assert result["ok"] is True
+    assert result["speech"] == reply
+    assert "delivery_speech" not in result
     assert observed == {
         "workflow_id": "deep_dive",
         "transcript": "/deep_dive https://example.com/product",
     }
+
+    condenser = Mock(return_value=("The report has new links.", False))
+    speaker = Mock()
+    monkeypatch.setattr(scheduled_task_runner, "_run_with_timeout", condenser)
+    monkeypatch.setattr(scheduled_task_runner, "_notification_allowed", lambda _: True)
+    monkeypatch.setattr(scheduled_task_runner, "speak_delivered_result", speaker)
+    scheduled_task_runner._deliver_scheduled_speech(task, "success", reply, "2026-11-29T18:00:00")
+
+    if destination == "native":
+        condenser.assert_called_once_with(
+            scheduled_task_runner._condense_workflow_speech, ("cloud", payload["query"], reply, 5), 20,
+        )
+        speaker.assert_called_once_with("native", "The report has new links.", "cloud")
+    else:
+        condenser.assert_not_called()
+        speaker.assert_not_called()
+    assert result["speech"] == reply
+
+
+@pytest.mark.parametrize(("status", "reply", "called", "expected"), [
+    ("success", "The report is ready.", False, "The report is ready."),
+    ("success", "The report is ready. It contains the latest changes from the team.", True,
+     "The report is ready. The rest is in Scheduled Tasks."),
+    ("failure", "The workflow failed. Its report may still be listed in the active directory.", False,
+     "The workflow failed. The rest is in Scheduled Tasks."),
+])
+def test_workflow_speech_cap_keeps_delivery_available_on_formatter_timeout(monkeypatch, status, reply, called, expected):
+    monkeypatch.setenv("JARVIS_OVERRIDE_JARVIS_WAKE_MULTI_TURN_WORD_LIMIT", "5")
+    condenser = Mock(side_effect=scheduled_task_runner.ScheduledTaskTimeoutError())
+    speaker = Mock()
+    monkeypatch.setattr(scheduled_task_runner, "_run_with_timeout", condenser)
+    monkeypatch.setattr(scheduled_task_runner, "_notification_allowed", lambda _: True)
+    monkeypatch.setattr(scheduled_task_runner, "speak_delivered_result", speaker)
+    task = {"id": 17, "name": "Deep dive", "mode": "cloud", "task_type": "workflow",
+            "metadata": {"voice_delivery": "native"}}
+
+    notice = scheduled_task_runner._deliver_scheduled_speech(task, status, reply, "2026-11-29T18:00:00")
+
+    assert notice["result"]["ok"]
+    assert condenser.call_count == int(called)
+    speaker.assert_called_once_with("native", expected, "cloud")
+
+
+@pytest.mark.parametrize(("length", "cue"), [
+    (1200, ""),
+    (7089, " The rest is in Scheduled Tasks."),
+])
+def test_workflow_condenser_uses_configured_model_and_signals_an_excerpt(monkeypatch, length, cue):
+    import llm_provider
+
+    provider = Mock()
+    provider.chat.return_value = "The report has new links."
+    factory = Mock(return_value=("ollama", "fixture", provider))
+    monkeypatch.setattr(llm_provider, "create_configured_provider", factory)
+    monkeypatch.setenv("JARVIS_OVERRIDE_JARVIS_WAKE_MULTI_TURN_WORD_LIMIT", "5")
+    monkeypatch.setattr(scheduled_task_runner, "_run_with_timeout", lambda target, args, _: target(*args))
+    monkeypatch.setattr(scheduled_task_runner, "_notification_allowed", lambda _: True)
+    speaker = Mock()
+    monkeypatch.setattr(scheduled_task_runner, "speak_delivered_result", speaker)
+    task = {"id": 17, "name": "Deep dive", "mode": "local", "task_type": "workflow",
+            "task_payload": '{"query":"Find new articles"}', "metadata": {"voice_delivery": "native"}}
+    original = " ".join(f"Item {index}: completed." for index in range(400))[:length]
+
+    notice = scheduled_task_runner._deliver_scheduled_speech(task, "success", original, "2026-11-29T18:00:00")
+
+    assert notice["result"]["ok"]
+    speaker.assert_called_once_with("native", f"The report has new links.{cue}", "local")
+    factory.assert_called_once_with(mode="local", default_provider="ollama", disable_server_side_tools=True)
+    prompt = provider.chat.call_args.args[0]
+    assert "Find new articles" in prompt
+    assert prompt.split("(USE NAMES FROM HERE):\n", 1)[1].split("\n\nRaw tool data", 1)[0] == original[:1200]
+    assert "MAX 5 words" in provider.chat.call_args.kwargs["system_prompt"]
 
 
 def test_runner_does_not_start_workflow_with_unavailable_tool(monkeypatch):

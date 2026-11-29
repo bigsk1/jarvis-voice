@@ -218,5 +218,29 @@ const button = element('scheduledTaskSave');
     assert.equal(trigger.disabled, false);
     assert.equal(trigger.textContent, 'Edit');
     if (scenario === 'task-error') assert.equal(toast.length, 1);
+  } else if (scenario === 'voice-run-history') {
+    const runs = [
+      [{channel: 'voice', destination: 'silent', result: {ok: true, status: 'silent'}},
+       {channel: 'email', result: {ok: true, data: {to_name: 'Test recipient'}}}],
+      [{channel: 'voice', destination: 'native', result: {ok: true}}],
+      [{channel: 'voice', destination: 'native', result: {ok: false, error: 'cooldown_suppressed'}}],
+      [{channel: 'voice', destination: 'living_room', result: {ok: false, error: 'Speaker offline'}}],
+    ].map(notifications => ({status: 'success', metadata: JSON.stringify({notifications})}));
+    api.listScheduledTaskRuns = async () => ({runs});
+    await sandbox.viewScheduledTask(task.id);
+    Object.assign(sandbox, {taskRecord: task, testRuns: runs});
+    const card = vm.runInContext(`
+      scheduledTaskRunsExpanded[taskRecord.id] = true;
+      scheduledTaskRuns[taskRecord.id] = testRuns;
+      renderScheduledTaskCard(taskRecord);
+    `, sandbox);
+    for (const html of [element('viewContent').innerHTML, card]) {
+      assert.match(html, /Speech disabled for this run/);
+      assert.match(html, /Voice delivery completed/);
+      assert.match(html, /Voice delivery suppressed by cooldown/);
+      assert.match(html, /Voice delivery failed: Speaker offline/);
+      assert.match(html, /Email sent to Test recipient/);
+      assert.doesNotMatch(html, /voice sent/i);
+    }
   } else throw Error('Unknown scenario');
 })().catch(error => {console.error(error);process.exitCode = 1;});

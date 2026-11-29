@@ -148,7 +148,7 @@ events.forEach(event => {
             check=True,
         )
 
-    def test_proactive_tts_is_limited_to_docker_deployments(self) -> None:
+    def test_proactive_tts_is_limited_to_docker_and_respects_reminder_delivery(self) -> None:
         script = r"""
 const fs = require('fs');
 const vm = require('vm');
@@ -162,6 +162,7 @@ const ProactiveManager = sandbox.window.ProactiveManager;
 
 function createManager(deployment) {
   const spoken = [];
+  const notifications = [];
   const manager = Object.create(ProactiveManager.prototype);
   manager.alerts = [];
   manager.reminders = [];
@@ -172,16 +173,23 @@ function createManager(deployment) {
     _generateAndPlayTTS: text => spoken.push(text)
   };
   manager._addToPanel = () => {};
-  manager._showBrowserNotification = () => {};
+  manager._showBrowserNotification = title => notifications.push(title);
   manager._updateBadge = () => {};
   manager._flashBadge = () => {};
-  return { manager, spoken };
+  return { manager, spoken, notifications };
 }
 
 const docker = createManager('docker');
 docker.manager._handleNewAlert({ id: 1, title: 'Service down', description: 'API unavailable' });
-docker.manager._handleNewReminder({ id: 2, title: 'Check backup', description: '' });
+docker.manager._handleNewReminder({ id: 2, title: 'Check backup', metadata: '{"gcal_synced":true}' });
 assert.strictEqual(docker.spoken.length, 2, 'Docker proactive events should use browser TTS');
+docker.manager._handleNewReminder({ id: 6, title: 'Quiet reminder', metadata: '{"voice_delivery":"silent"}' });
+docker.manager._handleNewReminder({ id: 7, title: 'Kitchen reminder', metadata: '{"voice_delivery":"kitchen_echo"}' });
+assert.strictEqual(docker.spoken.length, 2, 'Saved destinations must not trigger extra browser TTS');
+assert.strictEqual(docker.notifications.length, 4, 'Saved destinations still produce notifications');
+assert.strictEqual(docker.manager.counts.reminders, 3, 'Saved destinations still count as reminders');
+docker.manager._handleNewReminder({ id: 8, title: 'Old reminder', metadata: 'invalid json' });
+assert.strictEqual(docker.spoken.length, 3, 'Invalid legacy metadata keeps the default playback');
 
 const native = createManager('native');
 native.manager._handleNewAlert({ id: 3, title: 'Service down', description: '' });

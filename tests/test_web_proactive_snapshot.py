@@ -9,6 +9,8 @@ from types import SimpleNamespace
 from flask import Flask, request
 from server_package_utils import load_server_package
 
+from api.models.reminder import Reminder
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 load_server_package("jarvis_proactive_snapshot_test", ROOT / "jarvis-web/server")
@@ -38,6 +40,34 @@ def test_pending_snapshot_ignores_notified_cache(monkeypatch):
         "alerts": [alert], "reminders": [reminder], "counts": {"alerts": 1, "reminders": 1},
     }
     assert service.get_pending_counts() == {"alerts": 1, "reminders": 1}
+
+
+def test_proactive_event_keeps_saved_reminder_voice_delivery(monkeypatch):
+    timestamp = "2026-07-10T12:00:00"
+    reminder = Reminder(
+        id=73, title="Review backup", description=None, status="triggered", trigger_time=timestamp,
+        created_at=timestamp, triggered_at=timestamp, acknowledged_at=None, spoken=False,
+        spoken_at=None, related_intel_file=None, callback_url=None, recurrence_rule=None,
+        metadata='{"voice_delivery":"silent"}',
+    ).model_dump(mode="json")
+
+    def fake_get(url, **_kwargs):
+        key, items = ("alerts", []) if url.endswith("/api/alerts") else ("reminders", [reminder])
+        return SimpleNamespace(status_code=200, json=lambda: {key: items})
+
+    monkeypatch.setattr(proactive_service.requests, "get", fake_get)
+    monkeypatch.setattr(proactive_service, "get_internal_api_base_url", lambda: "http://jarvis-api")
+    monkeypatch.setattr(proactive_service, "get_internal_api_headers", lambda: {})
+    events = []
+    service = proactive_service.ProactiveService(broadcast_callback=lambda event, data: events.append((event, data)))
+
+    result = service.poll_and_notify()
+
+    assert result["new_reminders"] == [reminder]
+    assert len(events) == 1
+    event, data = events[0]
+    assert event == "proactive:reminder"
+    assert data["reminder"]["metadata"] == '{"voice_delivery":"silent"}'
 
 
 def test_subscribe_and_check_send_persisted_items_to_this_client(monkeypatch):

@@ -2,10 +2,12 @@ import asyncio
 import os
 import signal
 import subprocess
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+import speech_output
 
 from services import satellite_bridge
 
@@ -36,11 +38,13 @@ def test_transcription_uses_native_stt_with_selected_mode(monkeypatch, returncod
 def test_satellite_normalizes_for_native_playback_and_restricts_conversion(
     monkeypatch, mode, settings, text, expected,
 ):
-    def say(script, spoken, wav_path):
-        assert script.name == ("say.sh" if mode == "cloud" else "say-local.sh")
-        assert spoken == expected
-        Path(wav_path).write_bytes(b"fake provider output")
-        return 0
+    def say(command, *, env, **kwargs):
+        script = "say.sh" if mode == "cloud" else "say-local.sh"
+        assert command == [str(satellite_bridge.PROJECT_ROOT / "bin" / script), expected]
+        Path(env["JARVIS_TTS_OUTPUT_FILE"]).write_bytes(b"fake provider output")
+        process = Mock()
+        process.wait.return_value = 0
+        return nullcontext(process)
 
     def convert(command, *, env, **kwargs):
         assert command[:2] == ["ffmpeg", "-nostdin"]
@@ -53,30 +57,32 @@ def test_satellite_normalizes_for_native_playback_and_restricts_conversion(
 
     monkeypatch.setenv("JARVIS_SATELLITE_KEY", "example-satellite-secret")
     monkeypatch.setenv("OPENAI_API_KEY", "example-provider-secret")
-    monkeypatch.setattr(satellite_bridge, "get_config_value", lambda key, default=None: settings.get(key, default))
-    monkeypatch.setattr(satellite_bridge, "_run_tts_script", say)
-    monkeypatch.setattr(satellite_bridge.subprocess, "run", convert)
+    monkeypatch.setattr(speech_output, "get_config_value", lambda key, default=None: settings.get(key, default))
+    monkeypatch.setattr(speech_output, "export_config_environment", lambda selected_mode: {})
+    monkeypatch.setattr(speech_output.subprocess, "Popen", say)
+    monkeypatch.setattr(speech_output.subprocess, "run", convert)
 
     assert satellite_bridge.synthesize_pcm(text, mode) == b"\x01\x00"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="The native speech scripts use POSIX process groups")
 def test_timed_out_satellite_tts_kills_the_shell_and_its_children(monkeypatch, tmp_path):
-    deadline = satellite_bridge.TTS_TIMEOUT_SECONDS
-    wav_path = str(tmp_path / "speech.wav")
+    deadline = speech_output.TTS_TIMEOUT_SECONDS
+    wav_path = tmp_path / "speech.wav"
     process = Mock(pid=12345)
     process.wait.side_effect = [subprocess.TimeoutExpired("say.sh", deadline), -signal.SIGKILL]
-    popen = Mock(return_value=process)
+    popen = Mock(return_value=nullcontext(process))
     kill_group = Mock()
-    monkeypatch.setattr(satellite_bridge.subprocess, "Popen", popen)
-    monkeypatch.setattr(satellite_bridge.os, "killpg", kill_group)
+    monkeypatch.setattr(speech_output, "export_config_environment", lambda selected_mode: {})
+    monkeypatch.setattr(speech_output.subprocess, "Popen", popen)
+    monkeypatch.setattr(speech_output.os, "killpg", kill_group)
 
     with pytest.raises(subprocess.TimeoutExpired):
-        satellite_bridge._run_tts_script(Path("say.sh"), "Spoken words", wav_path)
+        speech_output._say("Spoken words", "cloud", output_file=wav_path)
 
     [command] = popen.call_args.args
-    assert command == ["say.sh", "Spoken words"]
-    assert popen.call_args.kwargs["env"]["JARVIS_TTS_OUTPUT_FILE"] == wav_path
+    assert command == [str(satellite_bridge.PROJECT_ROOT / "bin" / "say.sh"), "Spoken words"]
+    assert popen.call_args.kwargs["env"]["JARVIS_TTS_OUTPUT_FILE"] == str(wav_path)
     assert popen.call_args.kwargs["start_new_session"] is True
     kill_group.assert_called_once_with(process.pid, signal.SIGKILL)
     assert process.wait.call_args_list[0].kwargs == {"timeout": deadline}

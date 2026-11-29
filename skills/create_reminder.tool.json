@@ -1,7 +1,7 @@
 {
   "enabled": true,
   "name": "create_reminder",
-  "description": "Create reminder notifications and optional Calendar events. Interpret the user's wording into schedule selectors; Jarvis computes and validates dates before saving. Keep when as the original notification schedule and prefer the structured schedule argument for varied phrasing. For Monday at 5pm use kind=weekday, weekday=0, time=17:00; for every Friday at 11 a.m. use kind=weekly, weekday=4, time=11:00. Do not compute a calendar date. Keep appointment/event times in title/description, not the notification schedule. Bounded daily spans use ONE call, not separate recurring and one-time reminders. Never approximate unclear times, unsupported recurrence, or missing information: ask for clarification. On success confirm the actual saved result; do not create a replacement to correct or verify it. An invalid_reminder_schedule rejection means nothing was saved; only retry a faithful equivalent interpretation, never discard constraints.",
+  "description": "Create reminder notifications and optional Calendar events, with an optional speaker or silent delivery. Interpret the user's wording into schedule selectors; Jarvis computes and validates dates before saving. Keep when as the original notification schedule and prefer the structured schedule argument for varied phrasing. For Monday at 5pm use kind=weekday, weekday=0, time=17:00; for every Friday at 11 a.m. use kind=weekly, weekday=4, time=11:00. Do not compute a calendar date. Keep appointment/event times in title/description, not the notification schedule. Bounded daily spans use ONE call, not separate recurring and one-time reminders. Never approximate unclear times, unsupported recurrence, or missing information: ask for clarification. On success confirm the actual saved result; do not create a replacement to correct or verify it. An invalid_reminder_schedule rejection means nothing was saved; only retry a faithful equivalent interpretation, never discard constraints.",
   "script": "create_reminder.py",
   "parameters": {
     "type": "object",
@@ -17,6 +17,23 @@
       "when": {
         "type": "string",
         "description": "Original notification schedule wording, separate from what the reminder is about. Preserve weekdays, date qualifiers, timezone, and recurrence bounds. Use schedule to represent its meaning without calendar arithmetic. Examples: Monday at 5pm; tomorrow at noon; in 30 minutes; next 5 days at 2pm; every Wednesday at 14:00. For a bare 12-hour clock such as 'tomorrow at 3', ask AM/PM unless the user supplied a daypart; 24-hour clocks are unambiguous. Unsupported or ambiguous wording must be clarified, never shortened to a matching clock."
+      },
+      "delivery": {
+        "type": "object",
+        "description": "Use only when the user explicitly specifies where or whether to hear the reminder. Omit when no preference is stated. A room or location in the reminder subject is not a speaker request.",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": ["origin", "speaker", "silent"],
+            "description": "Use origin for 'on this speaker' or 'tell me here', speaker for a named speaker, and silent for an explicit request for no spoken reminder."
+          },
+          "speaker": {
+            "type": "string",
+            "description": "The user's requested speaker name, required with mode=speaker and omitted for other modes."
+          }
+        },
+        "required": ["mode"],
+        "additionalProperties": false
       },
       "schedule": {
         "type": "object",

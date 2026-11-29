@@ -37,6 +37,7 @@ def parser(*, legacy: bool = False) -> argparse.ArgumentParser:
     cli.add_argument('--speak', action='store_true', help='Also speak the final answer through the configured TTS provider')
     cli.add_argument('--voice-progress', action='store_true', help='Honor configured spoken progress updates (used by wake-word wrappers)')
     cli.add_argument('--request-source', choices=('cli', 'voice'), default='cli', help=argparse.SUPPRESS)
+    cli.add_argument('--voice-origin', help=argparse.SUPPRESS)
     cli.add_argument('--voice-history-stdin', action='store_true', help=argparse.SUPPRESS)
     cli.add_argument('--debug-thinking', action='store_true', help='Enable visible reasoning and show it on stderr when the provider supports it')
     cli.add_argument('--feedback', action='store_true', help='Collect LLM QA feedback; show a summary on stderr or include it in JSON')
@@ -206,6 +207,8 @@ def main(argv=None, *, legacy=False, orchestrator_factory=None, load_config_fn=N
         cli.error('--reply-before-cleanup requires --json')
     if args.stdin and args.request:
         cli.error('Use either request arguments or --stdin, not both')
+    if args.voice_origin and args.request_source != 'voice':
+        cli.error('--voice-origin requires --request-source voice')
     history = None
     if args.voice_history_stdin:
         if args.request_source != 'voice' or args.stdin:
@@ -285,7 +288,13 @@ def main(argv=None, *, legacy=False, orchestrator_factory=None, load_config_fn=N
                     options['conversation_history'] = history
                 if args.no_tools:
                     options['tool_policy'] = 'none'
-                result = reject_background_result(orch.process(transcript, **options))
+                context = contextlib.nullcontext()
+                if args.voice_origin:
+                    from voice_delivery import voice_delivery_context
+
+                    context = voice_delivery_context(args.voice_origin, original_query, history or ())
+                with context:
+                    result = reject_background_result(orch.process(transcript, **options))
                 code = 0 if result.get('ok') else 1
                 collect = args.feedback
                 if not collect and get_config_value('FEEDBACK_RANDOM_ENABLED', 'false').lower() == 'true':

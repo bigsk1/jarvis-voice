@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
         "slow-edit-catalog",
         "task-error",
         "cancel-task",
+        "voice-run-history",
     ],
 )
 def test_scheduled_task_edit_behavior(scenario):

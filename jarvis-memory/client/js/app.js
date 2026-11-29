@@ -2031,6 +2031,16 @@ function getScheduledRunNotificationLines(run) {
     const channel = item.channel || 'notification';
     const result = item.result || {};
 
+    if (channel === 'voice') {
+      if (result.ok) {
+        return result.status === 'silent' ? 'Speech disabled for this run' : 'Voice delivery completed';
+      }
+      if (result.error === 'cooldown_suppressed') {
+        return 'Voice delivery suppressed by cooldown';
+      }
+      return `Voice delivery failed: ${result.error || 'unknown error'}`;
+    }
+
     if (result.ok) {
       if (channel === 'email') {
         const toName = result.data?.to_name || result.data?.to || 'recipient';

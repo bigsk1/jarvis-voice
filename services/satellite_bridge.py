@@ -18,13 +18,13 @@ import json
 import logging
 import os
 import selectors
-import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import wave
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
@@ -44,9 +44,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "lib"))
 
 from config_loader import get_bool, get_config_value, get_int, load_config  # noqa: E402
-from speech_child_environment import speech_child_environment  # noqa: E402
-from tts_normalizer import normalize_tts_text  # noqa: E402
-from tts_style_tags import speech_tag_options  # noqa: E402
+from speech_output import SPEECH_RATE, synthesize_pcm  # noqa: E402
+from voice_delivery import speaker_for_echo  # noqa: E402
 
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_EVENT_HEADER_BYTES = 64 * 1024
@@ -54,19 +53,24 @@ MAX_EVENT_PAYLOAD_BYTES = 1024 * 1024
 # 90 seconds of the satellite's 16 kHz 16-bit mono microphone.
 MAX_UTTERANCE_BYTES = 16000 * 2 * 90
 MIN_UTTERANCE_SECONDS = 0.3
-# The satellite refuses a reply above 8 MB; stay under it.
-MAX_SPEECH_BYTES = 7 * 1024 * 1024
-SPEECH_RATE = 22050
 SPEECH_CHUNK_BYTES = 8192
-MAX_SPEECH_TEXT_CHARS = 6000
 STT_TIMEOUT_SECONDS = 90
-TTS_TIMEOUT_SECONDS = 200
 SPEECH_WRITE_TIMEOUT_SECONDS = 10
 # The satellite gives up on a chat reply after 60 seconds.
 CHAT_REPLY_SECONDS = 55
 CHAT_REAP_SECONDS = 900
 IDLE_SECONDS = 60
 UNCONFIRMED_REPLY = "Jarvis did not confirm that request. Check whether it finished before trying again."
+PENDING_QUESTION = "I'm still waiting for the result. Would you like me to check again?"
+PENDING_REPLY = "The result is still pending. Say 'check my last request' in a moment."
+CHECK_LAST_REQUEST = {
+    "check my last request",
+    "check the last request",
+    "what happened to my last request",
+    "what happened with my last request",
+}
+YES_TO_CHECK = {"yes", "yes please", "yes, please", "yeah", "sure", "please do"}
+NO_TO_CHECK = {"no", "no thanks", "no, thanks", "no thank you", "no, thank you"}
 VOICE_NAME = "jarvis"
 CHAT_PATH = "/v1/chat/completions"
 REQUEST_LOG = logging.getLogger("jarvis.satellite.requests")
@@ -163,66 +167,6 @@ def transcribe_wav(wav_path: str, mode: str) -> str:
     return result.stdout.strip()
 
 
-def _run_tts_script(script: Path, text: str, wav_path: str) -> int:
-    process = subprocess.Popen(
-        [str(script), text],
-        env={**os.environ, "JARVIS_TTS_OUTPUT_FILE": wav_path},
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
-    try:
-        return process.wait(timeout=TTS_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        # The shell can still be waiting on curl or an audio converter.
-        try:
-            if os.name == "posix":
-                os.killpg(process.pid, signal.SIGKILL)
-            else:
-                process.kill()
-        except ProcessLookupError:
-            pass
-        process.wait()
-        raise
-
-
-def synthesize_pcm(text: str, mode: str) -> bytes:
-    """Speak text in the mode's configured voice; return 16-bit mono PCM."""
-    if not text.strip():
-        return b""
-    default_provider = "openai" if mode == "cloud" else "kokoro"
-    provider = (
-        get_config_value("TTS_PROVIDER_OVERRIDE", "")
-        or get_config_value("TTS_PROVIDER", "")
-        or default_provider
-    )
-    if mode == "local" and provider != "qwen3-tts":
-        # say-local.sh uses Kokoro for every provider setting other than Qwen3-TTS.
-        provider = "kokoro"
-    spoken = normalize_tts_text(
-        text[:MAX_SPEECH_TEXT_CHARS],
-        **speech_tag_options(provider, get_config_value("ELEVENLABS_TTS_MODEL", "") or ""),
-    ).strip() or "Done. I shared the details in chat."
-    say = PROJECT_ROOT / "bin" / ("say.sh" if mode == "cloud" else "say-local.sh")
-    with tempfile.TemporaryDirectory(prefix="jarvis-satellite-") as scratch:
-        wav_path = os.path.join(scratch, "speech.wav")
-        if _run_tts_script(say, spoken, wav_path) != 0 or not os.path.isfile(wav_path):
-            raise RuntimeError("Text to speech failed")
-        with speech_child_environment(dict(os.environ)) as child_environment:
-            converted = subprocess.run(
-                ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", wav_path,
-                 "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", str(SPEECH_RATE), "-"],
-                capture_output=True,
-                timeout=60,
-                check=False,
-                env=child_environment,
-            )
-    if converted.returncode != 0 or not converted.stdout:
-        raise RuntimeError("Text to speech conversion failed")
-    return converted.stdout[: MAX_SPEECH_BYTES - MAX_SPEECH_BYTES % 2]
-
-
 def _wake_turn_environment() -> dict[str, str]:
     """Apply the wake listener's response style, as question-orchestrator.sh does."""
     environment = dict(os.environ)
@@ -242,14 +186,14 @@ def _wake_turn_environment() -> dict[str, str]:
 class TurnReply:
     speech: str = UNCONFIRMED_REPLY
     outcome: str = "ok"
+    pending: Future[TurnReply] | None = None
 
 
-def _read_turn_reply(process: subprocess.Popen[bytes], deadline: float) -> bytes:
+def _read_turn_reply(process: subprocess.Popen[bytes], deadline: float, output: bytearray) -> bytes:
     """Read the CLI's one JSON line without waiting for the process to exit."""
     assert process.stdout is not None
     with selectors.DefaultSelector() as selector:
         selector.register(process.stdout, selectors.EVENT_READ)
-        output = bytearray()
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not selector.select(remaining):
@@ -263,33 +207,38 @@ def _read_turn_reply(process: subprocess.Popen[bytes], deadline: float) -> bytes
                 return bytes(output)
 
 
-def ask_jarvis(query: str, mode: str) -> TurnReply:
+def ask_jarvis(query: str, mode: str, *, origin: str | None = None) -> TurnReply:
     """Run one voice turn and return the speech Jarvis prepared for it.
 
     Spoken progress stays off: it would play on this host's speaker, not the
-    satellite's. A turn that outlasts the satellite's wait keeps running, since
-    stopping it could leave a tool half done; the reply says it is unconfirmed.
+    satellite's. A turn that outlasts the satellite's wait keeps running and
+    hands its eventual reply to the bridge for a status check.
     """
     deadline = time.monotonic() + CHAT_REPLY_SECONDS
+    voice_options = ["--voice-origin", origin] if origin is not None else []
     process = subprocess.Popen(
         [sys.executable, str(PROJECT_ROOT / "orchestrator" / "orchestrator_v2.py"), mode, query,
-         "--json", "--request-source", "voice", "--reply-before-cleanup"],
+         "--json", "--request-source", "voice", "--reply-before-cleanup", *voice_options],
         env=_wake_turn_environment(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
+    output = bytearray()
     try:
-        output = _read_turn_reply(process, deadline)
+        reply = _parse_turn_reply(_read_turn_reply(process, deadline, output))
     except TimeoutError:
-        return TurnReply(outcome="timeout")
-    finally:
-        if process.poll() is None:
-            threading.Thread(target=_reap, args=(process,), daemon=True).start()
-        else:
-            assert process.stdout is not None
-            process.stdout.close()
+        pending: Future[TurnReply] = Future()
+        threading.Thread(target=_finish_delayed_turn, args=(process, output, pending), daemon=True).start()
+        return TurnReply(PENDING_QUESTION, "timeout", pending)
+    except OSError:
+        reply = TurnReply(outcome="worker_error")
+    threading.Thread(target=_reap, args=(process, CHAT_REAP_SECONDS), daemon=True).start()
+    return reply
+
+
+def _parse_turn_reply(output: bytes) -> TurnReply:
     if not output:
         return TurnReply(outcome="worker_error")
     try:
@@ -307,9 +256,27 @@ def ask_jarvis(query: str, mode: str) -> TurnReply:
     return TurnReply(outcome="worker_error" if outcome == "worker_error" else "invalid_reply")
 
 
-def _reap(process: subprocess.Popen[bytes]) -> None:
+def _finish_delayed_turn(
+    process: subprocess.Popen[bytes], output: bytearray, pending: Future[TurnReply],
+) -> None:
+    deadline = time.monotonic() + CHAT_REAP_SECONDS
     try:
-        process.communicate(timeout=CHAT_REAP_SECONDS)
+        reply = _parse_turn_reply(_read_turn_reply(process, deadline, output))
+    except TimeoutError:
+        reply = TurnReply(outcome="timeout")
+    except OSError:
+        reply = TurnReply(outcome="worker_error")
+    pending.set_result(reply)
+    _reap(process, max(0, deadline - time.monotonic()))
+
+
+def _reap(process: subprocess.Popen[bytes], timeout: float) -> None:
+    if process.poll() is not None:
+        assert process.stdout is not None
+        process.stdout.close()
+        return
+    try:
+        process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         process.kill()
         process.communicate()
@@ -329,6 +296,7 @@ class ChatRequest(BaseModel):
 
 def create_app(config: SatelliteConfig) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+    delayed_turns: dict[str, tuple[float, Future[TurnReply]]] = {}
 
     @app.middleware("http")
     async def log_chat(request: Request, call_next: RequestResponseEndpoint) -> Response:
@@ -359,7 +327,9 @@ def create_app(config: SatelliteConfig) -> FastAPI:
 
     @app.post(CHAT_PATH)
     async def chat(request: Request) -> JSONResponse:
-        if not config.allows(request.client.host if request.client else None):
+        started = time.monotonic()
+        peer = request.client.host if request.client else None
+        if peer is None or not config.allows(peer):
             raise HTTPException(403, "This address is not a configured satellite")
         scheme, _, supplied_key = request.headers.get("authorization", "").partition(" ")
         if scheme.lower() != "bearer" or not compare_digest(supplied_key.encode(), config.key.encode()):
@@ -383,7 +353,29 @@ def create_app(config: SatelliteConfig) -> FastAPI:
         if body.stream or current.role != "user" or not query:
             raise HTTPException(400, "Expected a non-streaming request ending in user text")
 
-        reply = await run_in_threadpool(ask_jarvis, query, config.mode)
+        # A bare yes/no only answers our question if the Echo sent it back
+        # as the immediately preceding reply. The result is scoped to this peer.
+        words = " ".join(query.lower().rstrip(".?!").split())
+        delayed = delayed_turns.get(peer)
+        previous = body.messages[-2] if len(body.messages) > 1 else None
+        answering_check = (
+            delayed is not None and isinstance(previous, dict)
+            and previous.get("role") == "assistant" and previous.get("content") == PENDING_QUESTION
+        )
+        if answering_check and words in NO_TO_CHECK:
+            reply = TurnReply("Okay. You can say 'check my last request' later.")
+        elif words in CHECK_LAST_REQUEST or (answering_check and words in YES_TO_CHECK):
+            if delayed is None:
+                reply = TurnReply("There's no delayed reply saved for this Echo.")
+            elif delayed[1].done():
+                reply = delayed[1].result()
+            else:
+                reply = TurnReply(PENDING_REPLY, "pending")
+        else:
+            reply = await run_in_threadpool(ask_jarvis, query, config.mode, origin=speaker_for_echo(peer))
+            delayed = delayed_turns.get(peer)
+            if reply.pending is not None and (delayed is None or started >= delayed[0]):
+                delayed_turns[peer] = started, reply.pending
         request.state.turn_outcome = reply.outcome
         return JSONResponse(
             {"choices": [{"message": {"role": "assistant", "content": reply.speech}}]},

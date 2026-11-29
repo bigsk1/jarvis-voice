@@ -4,14 +4,15 @@ Scheduled Task Runner
 Polls for due scheduled tasks and executes them.
 """
 
-import os
-import sys
-import time
-import json
 import hashlib
+import json
 import multiprocessing
+import os
+import re
 import signal
 import subprocess
+import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -21,6 +22,9 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent.parent / 'orchestrator'))
 
 from config_loader import (
+    DEFAULT_JARVIS_MULTI_TURN_WORD_LIMIT,
+    DEFAULT_JARVIS_QA_WORD_LIMIT,
+    config_override_scope,
     config_scope,
     get_active_config_mode,
     get_config_value,
@@ -28,10 +32,17 @@ from config_loader import (
     load_config,
 )
 from service_logger import ServiceLogger
+from voice_delivery import SILENT, speak_delivered_result, stored_voice_delivery
+
 from api.managers.scheduled_task_manager import ScheduledTaskManager
 
 PROJECT_ROOT = Path(__file__).parent.parent
 NOTIFICATION_RATE_LIMIT_FILE = PROJECT_ROOT / "data" / ".scheduled_task_notification_rate_limit"
+_SENTENCE_END = re.compile(r"""(?:[.!?]+|…)[)"'”’\]*_`]*(?=\s|$)""")
+_ABBREVIATED_END = re.compile(r"\b(?:(?:[A-Za-z]\.){2,}|(?:Mr|Mrs|Ms|Dr|Prof|St|vs)\.)$", re.IGNORECASE)
+_ORDERED_LIST_MARKER = re.compile(r"(?:^[ \t]*|(?<=[:;.!?])[ \t]+)(?P<number>\d+)\.(?=\s|$)", re.MULTILINE)
+_MORE_IN_SCHEDULED_TASKS = "The rest is in Scheduled Tasks."
+_WORKFLOW_SPEECH_TIMEOUT_SECONDS = 20
 
 
 class ScheduledTaskTimeoutError(TimeoutError):
@@ -85,27 +96,76 @@ def _recover_abandoned_locks(
     return recovered
 
 
-def _run_query_task(mode: str, query: str) -> dict:
-    with config_scope(mode):
+def _wake_response_overrides() -> dict[str, str]:
+    style = (get_config_value("JARVIS_WAKE_RESPONSE_STYLE", "auto") or "auto").strip().lower()
+    overrides = {"JARVIS_RESPONSE_STYLE": style if style in {"auto", "casual"} else "auto"}
+    for setting in ("QA_WORD_LIMIT", "MULTI_TURN_WORD_LIMIT"):
+        value = (get_config_value(f"JARVIS_WAKE_{setting}", "") or "").strip()
+        if value:
+            overrides[f"JARVIS_{setting}"] = value
+    return overrides
+
+
+def _cap_delivery_speech(speech: str, limit: int, *, show_more: bool = False) -> str:
+    words = speech.split(maxsplit=limit)
+    if len(words) <= limit:
+        return f"{speech.rstrip()} {_MORE_IN_SCHEDULED_TASKS}" if show_more else speech
+
+    cutoff = len(speech) - len(words[-1])
+    prefix = speech[:cutoff].rstrip()
+    markers = {marker.end(): marker.start('number') for marker in _ORDERED_LIST_MARKER.finditer(prefix)}
+    sentence_end = 0
+    for boundary in _SENTENCE_END.finditer(prefix):
+        if boundary.group().startswith("."):
+            if (
+                boundary.start() + 1 in markers
+                or _ABBREVIATED_END.search(prefix, 0, boundary.start() + 1)
+            ):
+                continue
+        sentence_end = boundary.end()
+    if sentence_end:
+        return f"{prefix[:sentence_end]} {_MORE_IN_SCHEDULED_TASKS}"
+    excerpt = prefix[:markers.get(len(prefix), len(prefix))].rstrip(" ,;:")
+    return f"{excerpt}… {_MORE_IN_SCHEDULED_TASKS}" if excerpt else _MORE_IN_SCHEDULED_TASKS
+
+
+def _delivery_word_target(*, multi_turn: bool) -> int:
+    if multi_turn:
+        setting, default = "MULTI_TURN_WORD_LIMIT", DEFAULT_JARVIS_MULTI_TURN_WORD_LIMIT
+    else:
+        setting, default = "QA_WORD_LIMIT", DEFAULT_JARVIS_QA_WORD_LIMIT
+    return max(1, get_int(f"JARVIS_WAKE_{setting}", get_int(f"JARVIS_{setting}", default)))
+
+
+def _run_query_task(mode: str, query: str, *, quiet: bool = False, speaker_bound: bool = False) -> dict:
+    with config_scope(mode, overrides={"STATUS_UPDATES_ENABLED": "false"} if quiet or speaker_bound else None):
         from orchestrator_v2 import Orchestrator
 
-        orch = Orchestrator(mode)
         from lib.background_tasks.admission import reject_background_result
-        return reject_background_result(orch.process(
-            query, original_query=query, request_source='scheduled',
-        ))
+
+        with config_override_scope(_wake_response_overrides() if speaker_bound else None):
+            orch = Orchestrator(mode)
+            result = reject_background_result(orch.process(
+                query, original_query=query, request_source='scheduled',
+            ))
+            if speaker_bound and (speech := result.get("speech")):
+                target = _delivery_word_target(multi_turn=bool(result.get("tools_used")))
+                result["delivery_speech"] = _cap_delivery_speech(speech, 2 * target)
+            return result
 
 
-def _run_workflow_task(mode: str, workflow_id: str, query: str | None = None) -> dict:
-    with config_scope(mode):
+def _run_workflow_task(
+    mode: str, workflow_id: str, query: str | None = None, *, quiet: bool = False,
+) -> dict:
+    with config_scope(mode, overrides={"STATUS_UPDATES_ENABLED": "false"} if quiet else None):
         from executor import ToolExecutor
-        from workflow_loader import WorkflowLoader
         from pipeline_executor import PipelineExecutor
         from tool_schema import get_tool_registry
         from workflow_availability import (
             check_workflow_registry_availability,
             workflow_unavailable_message,
         )
+        from workflow_loader import WorkflowLoader
 
         loader = WorkflowLoader(explicit_only=True)
         workflow = loader.get_workflow(workflow_id)
@@ -123,7 +183,7 @@ def _run_workflow_task(mode: str, workflow_id: str, query: str | None = None) ->
         availability = check_workflow_registry_availability(workflow, registry)
         if not availability["available"]:
             message = workflow_unavailable_message(workflow, availability)
-            return {
+            result = {
                 "ok": False,
                 "speech": message,
                 "error": message,
@@ -136,20 +196,27 @@ def _run_workflow_task(mode: str, workflow_id: str, query: str | None = None) ->
                 "steps_completed": 0,
             }
 
-        tool_executor = ToolExecutor(mode=mode, registry=registry)
-        executor = PipelineExecutor(mode, tool_executor)
-
-        trigger = workflow.get("triggers", {}).get("explicit", [f"/{workflow['id']}"])[0]
-        transcript = f"{trigger} {query.strip()}" if query and query.strip() else trigger
-        return executor.execute(workflow, transcript)
+        else:
+            tool_executor = ToolExecutor(mode=mode, registry=registry)
+            executor = PipelineExecutor(mode, tool_executor)
+            trigger = workflow.get("triggers", {}).get("explicit", [f"/{workflow['id']}"])[0]
+            transcript = f"{trigger} {query.strip()}" if query and query.strip() else trigger
+            result = executor.execute(workflow, transcript)
+        return result
 
 
 def _execute_scheduled_task(task: dict, payload: dict) -> dict:
     """Dispatch one scheduled task inside its isolated worker process."""
+    destination = stored_voice_delivery(task.get('metadata'))
+    quiet = destination is not None
+    speaker_bound = quiet and destination != SILENT
     if task['task_type'] == 'query':
-        return _run_query_task(task['mode'], payload.get('query', ''))
+        return _run_query_task(
+            task['mode'], payload.get('query', ''), quiet=quiet,
+            speaker_bound=speaker_bound,
+        )
     if task['task_type'] == 'workflow':
-        return _run_workflow_task(task['mode'], task['task_target'], payload.get('query'))
+        return _run_workflow_task(task['mode'], task['task_target'], payload.get('query'), quiet=quiet)
     raise ValueError(f"Unsupported task_type: {task['task_type']}")
 
 
@@ -440,6 +507,80 @@ def _maybe_send_notifications(task: dict, *, status: str, summary: str | None, e
     return results
 
 
+def _condense_workflow_speech(mode: str, query: str, speech: str, target: int) -> tuple[str, bool]:
+    from llm_provider import create_configured_provider
+    from model_prompt_overrides import load_model_prompt_override
+    from response_formatter import MULTI_TURN_RESPONSE_EXCERPT_CHARS, ResponseFormatter
+
+    with config_scope(mode, overrides={"JARVIS_MULTI_TURN_WORD_LIMIT": str(target)}):
+        provider_type, model, provider = create_configured_provider(
+            mode=mode, default_provider="openai" if mode == "cloud" else "ollama",
+            disable_server_side_tools=True,
+        )
+        formatter = ResponseFormatter(
+            provider=provider,
+            prompt_override=load_model_prompt_override(provider_type, model or "", mode),
+            extract_useful_data_fn=lambda _: "",
+        )
+        summary = formatter.format_multi_turn_summary(query, [], {}, speech)
+        # The formatter returns the original on failure. In that case the
+        # playback cap decides whether anything was omitted.
+        excerpted = len(speech) > MULTI_TURN_RESPONSE_EXCERPT_CHARS and summary.strip() != speech.strip()
+        return summary, excerpted
+
+
+def _prepare_workflow_speech(task: dict, speech: str, *, condense: bool) -> str:
+    mode = task["mode"]
+    with config_scope(mode):
+        target = _delivery_word_target(multi_turn=True)
+    show_more = False
+    if condense and len(speech.split(maxsplit=target)) > target:
+        # This optional call runs after the workflow result and schedule are saved.
+        query = _parse_json_field(task.get("task_payload")).get("query") or task["name"]
+        try:
+            summary, excerpted = _run_with_timeout(
+                _condense_workflow_speech, (mode, query, speech, target), _WORKFLOW_SPEECH_TIMEOUT_SECONDS,
+            )
+            if summary and summary.strip():
+                speech = summary
+                show_more = excerpted
+        except (OSError, RuntimeError, EOFError):
+            print("Scheduled workflow speech condensation failed. Using the saved result.", file=sys.stderr)
+    return _cap_delivery_speech(speech, 2 * target, show_more=show_more)
+
+
+def _deliver_scheduled_speech(
+    task: dict, status: str, reply: str | None, scheduled_for: str | None,
+) -> dict | None:
+    destination = stored_voice_delivery(task.get("metadata"))
+    if destination is None:
+        return None
+    delivery = {"channel": "voice", "outcome": status, "destination": destination}
+    if destination == SILENT:
+        return {**delivery, "result": {"ok": True, "status": "silent"}}
+    try:
+        identifier = _notification_identifier(task["id"], "voice", status, scheduled_for)
+        if not _notification_allowed(identifier):
+            return {**delivery, "result": {"ok": False, "error": "cooldown_suppressed"}}
+        if not reply:
+            reply = (
+                f"Scheduled task {task['name']} finished. You can open its result in Scheduled Tasks."
+                if status == "success" else
+                f"Scheduled task {task['name']} did not complete. Check its run for details."
+            )
+        elif task.get("task_type") == "workflow":
+            reply = _prepare_workflow_speech(task, reply, condense=status == "success")
+        speak_delivered_result(destination, reply, task["mode"])
+    except Exception as exc:
+        # Delivery runs after the task. Keep the recorded tool outcome even if
+        # the speaker or speech provider is unavailable.
+        from voice_delivery import VoiceDeliveryError
+
+        message = str(exc) if isinstance(exc, VoiceDeliveryError) else "Voice delivery did not complete."
+        return {**delivery, "result": {"ok": False, "error": message}}
+    return {**delivery, "result": {"ok": True}}
+
+
 def main():
     mode = _load_mode()
     manager = ScheduledTaskManager(mode=mode)
@@ -483,8 +624,9 @@ def main():
 
             for task in due_tasks:
                 task_id = task['id']
+                scheduled_for = task['next_run_at']
                 manual_run_once = manager.is_manual_run_once(task)
-                if not manager.acquire_lock(task_id, owner):
+                if not manager.acquire_lock(task_id, owner, scheduled_for=scheduled_for):
                     continue
 
                 run_id = manager.create_run(task_id, metadata={"task_name": task['name']})
@@ -495,7 +637,6 @@ def main():
                 result = {}
                 execution_provider = None
                 execution_model = None
-                scheduled_for = task.get('next_run_at')
 
                 try:
                     payload = json.loads(task.get('task_payload') or "{}")
@@ -522,31 +663,18 @@ def main():
 
                 duration_ms = round((time.time() - started) * 1000, 2)
                 next_run = None
-                notification_results = []
                 try:
                     next_run = manager.resolve_followup_next_run(
                         task,
-                        reference_utc=task.get('next_run_at'),
+                        reference_utc=scheduled_for,
                         manual_run_once=manual_run_once,
                     )
-                    notification_results = _maybe_send_notifications(
-                        task,
-                        status=status,
-                        summary=summary,
-                        error=error,
-                        scheduled_for=scheduled_for,
-                        next_run=next_run
-                    )
-                    for item in notification_results:
-                        if not item.get("result", {}).get("ok"):
-                            logger.log_error("Scheduled task notification issue", {
-                                "task_id": task_id,
-                                "channel": item.get("channel"),
-                                "outcome": item.get("outcome"),
-                                "error": item.get("result", {}).get("error"),
-                            })
-                    manager.finish_run(
+                    finished = manager.finish_run(
+                        task_id,
                         run_id,
+                        owner,
+                        scheduled_for=scheduled_for,
+                        next_run_at=next_run,
                         status=status,
                         mode=task['mode'],
                         provider=execution_provider,
@@ -560,15 +688,8 @@ def main():
                         duration_ms=duration_ms,
                         completion_guard_applied=False,
                         feedback_collected=False,
-                        metadata={"task_name": task['name'], "notifications": notification_results}
-                    )
-                    manager.release_lock_and_update(
-                        task_id,
-                        status=status,
-                        error=error,
-                        duration_ms=duration_ms,
+                        metadata={"task_name": task['name'], "notifications": []},
                         summary=summary[:500] if summary else None,
-                        next_run_at=next_run
                     )
                 except Exception as cleanup_exc:
                     cleanup_reason = (
@@ -604,12 +725,51 @@ def main():
                         "next_run_at": next_run,
                     }, success=recovered)
                     continue
+                if not finished:
+                    logger.log_error("Scheduled task run no longer owned by this runner", {
+                        "task_id": task_id, "run_id": run_id,
+                    })
+                    continue
+
                 logger.log_action("run_task", {
                     "task_id": task_id,
                     "name": task['name'],
                     "status": status,
                     "next_run_at": next_run
                 }, success=(status == 'success'))
+
+                notification_results = []
+                try:
+                    notification_results = _maybe_send_notifications(
+                        task, status=status, summary=summary, error=error,
+                        scheduled_for=scheduled_for, next_run=next_run,
+                    )
+                except Exception as exc:
+                    logger.log_error("Scheduled task notifications did not complete", {
+                        "task_id": task_id, "run_id": run_id, "error": str(exc),
+                    })
+
+                voice = _deliver_scheduled_speech(
+                    task, status, result.get('delivery_speech', result.get('speech')), scheduled_for,
+                )
+                if voice is not None:
+                    notification_results.append(voice)
+                if notification_results:
+                    try:
+                        manager.record_run_notifications(run_id, notification_results)
+                    except Exception as exc:
+                        logger.log_error("Could not record scheduled task notifications", {
+                            "task_id": task_id, "run_id": run_id, "error": str(exc),
+                        })
+                for item in notification_results:
+                    delivery_error = item.get("result", {})
+                    if not delivery_error.get("ok"):
+                        logger.log_error("Scheduled task notification issue", {
+                            "task_id": task_id,
+                            "channel": item.get("channel"),
+                            "outcome": item.get("outcome"),
+                            "error": delivery_error.get("error"),
+                        })
 
             time.sleep(60)
 

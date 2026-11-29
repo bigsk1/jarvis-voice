@@ -8,12 +8,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-
 PROJECT_ROOT = Path(__file__).parent.parent.resolve()
 sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "orchestrator"))
 
-from orchestrator_v2 import Orchestrator
+from orchestrator_v2 import Orchestrator  # noqa: E402
 
 
 class FakeExecutor:
@@ -152,6 +151,39 @@ class ToolTurnBudgetTests(unittest.TestCase):
         self.assertTrue(result['terminal_failure'])
         self.assertEqual(len(calls), 1)
         self.assertEqual(orchestrator.router.calls, 1)
+
+    def test_voice_destination_clarification_is_spoken_without_retrying_schedule_writes(self):
+        clarification = "Which speaker should I use? Please name a configured speaker or ask for no speech."
+        arguments = {"delivery": {"mode": "speaker", "speaker": "upstairs"}}
+        for tool_name, transcript, tool_arguments in (
+            ("create_reminder", "Remind me to call the dentist tomorrow at noon on the upstairs speaker",
+             {**arguments, "title": "Call the dentist", "when": "tomorrow at noon"}),
+            ("schedule_task", "Check for rain tomorrow at noon and tell me on the upstairs speaker",
+             {**arguments, "name": "Check for rain"}),
+        ):
+            with self.subTest(tool_name=tool_name):
+                orchestrator = self._build_orchestrator(fail_on_calls=set(), tool_name=tool_name)
+                route = {
+                    "intent": "tool", "tool_name": tool_name, "arguments": tool_arguments,
+                }
+                tool_result = {
+                    "ok": False, "error": clarification, "speech": clarification,
+                    "error_code": "invalid_voice_delivery", "retry_safe": False,
+                    "completion": "rejected", "data": {"needs_clarification": True},
+                }
+                with (patch.object(orchestrator.router, "route", return_value=route) as router,
+                      patch.object(orchestrator.executor, "execute", return_value=tool_result) as executor,
+                      patch.object(orchestrator, "_log_conversation") as log):
+                    result = orchestrator.process(transcript)
+
+                router.assert_called_once()
+                executor.assert_called_once_with(tool_name, tool_arguments)
+                log.assert_called_once_with(transcript, clarification, [tool_name], success=False)
+                self.assertEqual(result["speech"], clarification)
+                self.assertEqual(result["error_code"], "invalid_voice_delivery")
+                self.assertEqual(result["completion"], "rejected")
+                self.assertTrue(result["terminal_failure"])
+                self.assertFalse(result["retry_safe"])
 
     def _build_orchestrator(self, *, fail_on_calls, tool_name="serpapi_yelp_search"):
         orchestrator = Orchestrator.__new__(Orchestrator)
@@ -443,6 +475,7 @@ def test_stop_before_routing_keeps_original_turn_summary():
 def test_denied_then_approved_prepared_call_reaches_real_tool_subprocess(tmp_path, monkeypatch):
     """The approval boundary controls the ordinary local tool executor."""
     import os
+
     from executor import ToolExecutor
     from tool_schema import ToolSchema
 

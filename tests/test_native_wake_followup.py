@@ -39,6 +39,8 @@ def write_executable(path: Path, body: str) -> None:
         ("custom-window", 1, "played:See you tomorrow.", 0),
         ("two-replies", 2, "played:Anything else?", 0),
         ("failed-result", 0, "played:Did you mean tomorrow?", 1),
+        ("delivery-clarification", 1, "played:Reminder set for the office.", 0),
+        ("standalone-delivery-clarification", 0, "played:Which speaker would you like?", 1),
         ("failed-playback", 0, "playback failed", 12),
         ("standalone", 0, "played:Did you mean tomorrow?", 0),
     ],
@@ -85,6 +87,8 @@ case "$1" in
             echo 'Stop listening.'
         elif [[ "$TEST_SCENARIO" == "farewell" ]]; then
             echo 'Goodbye!'
+        elif [[ "$TEST_SCENARIO" == "delivery-clarification" ]]; then
+            echo 'Office, please.'
         elif [[ "$4" == *-followup-2.wav ]]; then
             echo 'Nine.'
         else
@@ -92,6 +96,9 @@ case "$1" in
         fi
         ;;
     */orchestrator_v2.py)
+        if [[ "$TEST_SCENARIO" != standalone* ]]; then
+            [[ " $* " == *" --voice-origin native "* ]]
+        fi
         case "${@: -1}" in
             'Remind me to water the plants.')
                 [[ " $* " != *" --voice-history-stdin "* ]]
@@ -99,7 +106,11 @@ case "$1" in
                 answer='Did you mean tomorrow?'
                 if [[ "$TEST_SCENARIO" == "statement" ]]; then answer='See you tomorrow.'; fi
                 if [[ "$TEST_SCENARIO" == "failed-result" ]]; then ok=false; fi
-                jq -cn --argjson ok "$ok" --arg speech "$answer" '{ok:$ok, speech:$speech}'
+                if [[ "$TEST_SCENARIO" == *delivery-clarification ]]; then
+                    printf '%s\n' '{"ok":false,"speech":"Which speaker would you like?","error_code":"invalid_voice_delivery","completion":"rejected","retry_safe":false}'
+                else
+                    jq -cn --argjson ok "$ok" --arg speech "$answer" '{ok:$ok, speech:$speech}'
+                fi
                 # Keep the first orchestrator in cleanup until the test releases it.
                 for ((attempt=0; attempt<600; attempt++)); do
                     if [[ -e "$TEST_RELEASE" ]]; then
@@ -119,6 +130,14 @@ case "$1" in
                 answer='See you tomorrow.'
                 if [[ "$TEST_SCENARIO" == "two-replies" ]]; then answer='At nine?'; fi
                 jq -cn --arg speech "$answer" '{ok:true, speech:$speech}'
+                ;;
+            'Office, please.')
+                [[ " $* " == *" --voice-history-stdin "* && ! -e "$TEST_RELEASE" ]]
+                jq -e '
+                    . == [{role:"user",content:"Remind me to water the plants."},
+                          {role:"assistant",content:"Which speaker would you like?"}]
+                ' >/dev/null
+                printf '{"ok":true,"speech":"Reminder set for the office."}\n'
                 ;;
             'Nine.')
                 [[ " $* " == *" --voice-history-stdin "* && ! -e "$TEST_RELEASE" ]]
@@ -165,7 +184,7 @@ esac
         TEST_MODE=mode,
     )
     env.pop("JARVIS_TTS_OUTPUT_FILE", None)
-    arg = "Remind me to water the plants." if scenario == "standalone" else "--wake-session"
+    arg = "Remind me to water the plants." if scenario.startswith("standalone") else "--wake-session"
     with subprocess.Popen(
         ["bash", str(script_dir / script_name), arg],
         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -192,6 +211,8 @@ esac
     assert final_events.count("capture") == captures
     if scenario == "reply":
         assert next((audio / "logs").glob("qa-*-followup-1.txt")).read_text().strip() == "Yes."
+    if scenario == "delivery-clarification":
+        assert next((audio / "logs").glob("qa-*-followup-1.txt")).read_text().strip() == "Office, please."
     if scenario in {"quiet", "farewell"}:
         assert not list((audio / "logs").glob("qa-*-followup-*.txt"))
 

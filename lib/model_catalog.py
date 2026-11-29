@@ -19,11 +19,38 @@ retirement replacements, capabilities, and pricing metadata.
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import Any, TypedDict
 
 logger = logging.getLogger(__name__)
 
 OPENAI_MODELS_SOURCE = "https://platform.openai.com/docs/api-reference/models/list"
+
+
+class DecisionProviderCatalog(TypedDict):
+    default: str
+    models: tuple[str, ...]
+    endpoint: str
+
+
+DECISION_MODEL_CATALOG: dict[str, DecisionProviderCatalog] = {
+    "ollama": {
+        "default": "tev1:0.8b",
+        "models": ("tev1:0.8b", "tev1:latest", "clef-flash:9b"),
+        "endpoint": "/v1/systemone",
+    },
+    "openai": {
+        "default": "gpt-6-luna",
+        "models": ("gpt-6-luna",),
+        "endpoint": "https://api.openai.com/v1/decisions",
+    },
+}
+
+
+def get_default_decision_model(provider: str) -> str:
+    """Return the decision model default independently of chat configuration."""
+    entry = DECISION_MODEL_CATALOG.get(provider)
+    return entry["default"] if entry else ""
+
 
 XAI_MODELS_SOURCE = "https://docs.x.ai/developers/rest-api-reference/inference/models"
 XAI_MODEL_AUDIT_IGNORES = {

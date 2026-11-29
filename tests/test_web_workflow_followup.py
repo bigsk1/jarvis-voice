@@ -33,8 +33,8 @@ def _saved_prompt_sections(tmp_path, monkeypatch, calls):
     data = {name: payload for name, payload, _ in calls}
     handler._save_message_response(
         {'ok': True, 'tool_trace': [trace for _, _, trace in calls]},
-        data=data, pending_jobs=[], is_workflow=True,
-        workflow_data=data['workflow'], conversation_id=conversation_id, message_id='answer', mode='cloud',
+        data=data, pending_jobs=[], is_workflow='workflow' in data,
+        workflow_data=data.get('workflow'), conversation_id=conversation_id, message_id='answer', mode='cloud',
         tools_used=[name for name, _, _ in calls], vision_result=None, stash_info=None,
         run_status='completed', was_cancelled=False, effective_provider=None, effective_model=None,
         human_reaction_eligible=False, response_usage=None, original_user_message='Review the results.',
@@ -49,6 +49,26 @@ def _saved_prompt_sections(tmp_path, monkeypatch, calls):
         for line in prompt.splitlines() if line.startswith('  └─ ')
         for tool, payload in [line.removeprefix('  └─ ').split(' data: ', 1)]
     }
+
+
+def test_saved_scheduling_followup_passes_only_delivery_selection_and_receipt_to_orchestrator(tmp_path, monkeypatch):
+    calls = [
+        ('create_reminder', {'reminder_id': 11, 'voice_delivery': 'kitchen_echo'}, {
+            'tool': 'create_reminder', 'ok': True, 'arguments': {
+                'title': 'Take the bins out', 'delivery': {'mode': 'speaker', 'speaker': 'Kitchen', 'key': 'PRIVATE_SENTINEL'},
+            },
+        }),
+        ('schedule_task', {
+            'task_id': 17, 'voice_delivery': 'silent', 'task': {'metadata': '{"private":"PRIVATE_SENTINEL"}'},
+        }, _trace('schedule_task', 'create', delivery={'mode': 'silent'}, metadata={'private': 'PRIVATE_SENTINEL'})),
+    ]
+    sections = _saved_prompt_sections(tmp_path, monkeypatch, calls)
+
+    assert sections['create_reminder']['voice_delivery'] == 'kitchen_echo'
+    assert sections['create_reminder']['request']['delivery'] == {'mode': 'speaker', 'speaker': 'Kitchen'}
+    assert sections['schedule_task']['voice_delivery'] == 'silent'
+    assert sections['schedule_task']['request']['delivery'] == {'mode': 'silent'}
+    assert 'PRIVATE_SENTINEL' not in json.dumps(sections)
 
 
 @pytest.mark.parametrize('workflow_first', [True, False])

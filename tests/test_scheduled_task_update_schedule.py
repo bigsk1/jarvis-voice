@@ -49,6 +49,17 @@ def _create_task(manager, *, when="every 30 minutes", task_type="workflow"):
     )
 
 
+def _finish_task(manager, task, *, next_run_at=None):
+    task_id = task["id"]
+    slot = task["next_run_at"]
+    owner = f"{manager.mode}:4242:session"
+    assert manager.acquire_lock(task_id, owner, scheduled_for=slot)
+    assert manager.finish_run(
+        task_id, manager.create_run(task_id), owner, status="success",
+        scheduled_for=slot, next_run_at=next_run_at,
+    )
+
+
 @pytest.mark.parametrize("task_type", ["workflow", "query"])
 def test_notification_edit_keeps_interval_next_run(manager, schedule_clock, task_type):
     task_id = _create_task(manager, task_type=task_type)
@@ -108,7 +119,7 @@ def test_reenable_run_once_interval_with_same_phrase_gets_next_run(manager, sche
     manager.cancel_task(task_id)
     manager.run_now(task_id)
     if completed:
-        manager.release_lock_and_update(task_id, status="success", next_run_at=None)
+        _finish_task(manager, manager.get_task(task_id))
     else:
         assert manager.get_task(task_id)["last_status"] == manager.RUN_ONCE_PENDING_STATUS
     schedule_clock.now += timedelta(minutes=10)
@@ -145,9 +156,7 @@ def test_unchanged_phrase_does_not_overwrite_scheduler_advance(manager, schedule
 
     def read_then_advance(task_id):
         snapshot = original_get_task(task_id)
-        manager.release_lock_and_update(
-            task_id, status="success", next_run_at="2026-10-12T13:00:00"
-        )
+        _finish_task(manager, snapshot, next_run_at="2026-10-12T13:00:00")
         return snapshot
 
     with patch.object(manager, "get_task", side_effect=read_then_advance):
@@ -165,7 +174,7 @@ def test_completed_once_is_not_rescheduled_by_notification_edit(manager, schedul
     task_id = _create_task(manager, when="in 30 minutes")
     manager.cancel_task(task_id)
     manager.run_now(task_id)
-    manager.release_lock_and_update(task_id, status="success", next_run_at=None)
+    _finish_task(manager, manager.get_task(task_id))
     schedule_clock.now += timedelta(hours=1)
 
     assert manager.update_task(

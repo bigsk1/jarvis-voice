@@ -2630,7 +2630,11 @@ Mode: {self.mode}
                     
                     # Status update on error
                     is_server_error = '500' in str(error) or 'Internal Server Error' in str(error)
-                    is_single_call_failure = content_withheld or tool_name in SINGLE_CALL_TOOLS
+                    invalid_voice_delivery = (
+                        tool_name in {'create_reminder', 'schedule_task'}
+                        and result.get('error_code') == 'invalid_voice_delivery'
+                    )
+                    is_single_call_failure = content_withheld or invalid_voice_delivery or tool_name in SINGLE_CALL_TOOLS
                     if (tool_name == 'send_webhook' and isinstance(result.get('data'), dict)
                             and result['data'].get('retry_safe') is False):
                         is_single_call_failure = True
@@ -2684,7 +2688,10 @@ Mode: {self.mode}
                     # one attempt. Do not invite an LLM retry that the single-call cap
                     # will reject, and never switch a user-selected provider silently.
                     if is_single_call_failure:
-                        final_speech = _format_terminal_tool_failure(tool_name, error, arguments, result=result)
+                        final_speech = (
+                            speech if invalid_voice_delivery and speech
+                            else _format_terminal_tool_failure(tool_name, error, arguments, result=result)
+                        )
                         attempted_tools = list(dict.fromkeys([*state.tools_used, tool_name]))
                         self._log_conversation(conversation_query, final_speech, attempted_tools, success=False)
                         self.status_updater.mark_complete()
@@ -2703,6 +2710,8 @@ Mode: {self.mode}
                                if tool_name == "generate_audio" or content_withheld else {}),
                             **({"error_code": "prompt_injection_detected", "retry_safe": False}
                                if content_withheld else {}),
+                            **({"error_code": "invalid_voice_delivery", "retry_safe": False,
+                                "completion": "rejected"} if invalid_voice_delivery else {}),
                             "usage": state.total_usage if self._has_usage_data(state.total_usage) else None,
                             "server_side_tools": state.total_usage.get("server_side_tools", {}),
                         }

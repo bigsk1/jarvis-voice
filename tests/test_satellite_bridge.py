@@ -6,6 +6,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 import wave
 from dataclasses import replace
 from pathlib import Path
@@ -31,7 +32,7 @@ MIC = {"rate": 16000, "width": 2, "channels": 1}
 def chat(monkeypatch):
     turns = []
 
-    def ask(query, mode):
+    def ask(query, mode, *, origin):
         turns.append((query, mode))
         return satellite_bridge.TurnReply("A spoken reply")
 
@@ -113,7 +114,7 @@ def test_chat_logs_only_request_metadata(chat, caplog):
 def test_chat_failure_keeps_exception_details_out_of_logs_and_response(chat, monkeypatch, caplog):
     client, _ = chat
 
-    def fail(query, mode):
+    def fail(query, mode, *, origin):
         raise RuntimeError(query)
 
     monkeypatch.setattr(satellite_bridge, "ask_jarvis", fail)
@@ -150,10 +151,10 @@ def test_voice_turn_runs_the_wake_path_without_spoken_progress(monkeypatch):
     monkeypatch.setattr(satellite_bridge, "get_config_value", lambda key, default=None: settings.get(key, default))
     monkeypatch.setattr(satellite_bridge, "_read_turn_reply", lambda *_: b'{"ok":true,"speech":" It is noon. "}')
 
-    assert satellite_bridge.ask_jarvis("What time is it?", "cloud") == satellite_bridge.TurnReply("It is noon.")
+    assert satellite_bridge.ask_jarvis("What time is it?", "cloud", origin="living_room") == satellite_bridge.TurnReply("It is noon.")
     assert launched["command"][1:] == [
         str(PROJECT_ROOT / "orchestrator" / "orchestrator_v2.py"), "cloud", "What time is it?",
-        "--json", "--request-source", "voice", "--reply-before-cleanup",
+        "--json", "--request-source", "voice", "--reply-before-cleanup", "--voice-origin", "living_room",
     ]
     assert launched["start_new_session"] is True
     assert launched["env"]["JARVIS_OVERRIDE_JARVIS_RESPONSE_STYLE"] == "casual"
@@ -161,29 +162,124 @@ def test_voice_turn_runs_the_wake_path_without_spoken_progress(monkeypatch):
     assert "JARVIS_OVERRIDE_JARVIS_MULTI_TURN_WORD_LIMIT" not in launched["env"]
 
 
+def test_satellite_voice_origin_comes_from_the_authenticated_peer(monkeypatch):
+    calls = []
+
+    def ask(query, mode, *, origin):
+        calls.append(origin)
+        return satellite_bridge.TurnReply("Ready.")
+
+    monkeypatch.setattr(satellite_bridge, "ask_jarvis", ask)
+    monkeypatch.setattr(
+        satellite_bridge, "speaker_for_echo",
+        lambda peer: {"192.0.2.7": "living_room"}[peer],
+    )
+    with TestClient(satellite_bridge.create_app(CONFIG), client=("192.0.2.7", 50000)) as client:
+        response = client.post(CHAT, headers=HEADERS, json={**FIRST_TURN, "voice_origin": "native"})
+    assert response.status_code == 200
+    assert calls == ["living_room"]
+
+
 @pytest.mark.parametrize(("output", "outcome"), [
     (b"not json", "invalid_reply"),
     (b'{"ok":false,"error":"private detail"}', "worker_error"),
     (b'{"ok":false,"completion":"unknown","speech":"private exception detail"}', "worker_error"),
     (b"", "worker_error"),
-    (None, "timeout"),
 ])
-def test_unconfirmed_turn_gets_a_safe_reply_and_is_not_stopped_or_retried(monkeypatch, output, outcome):
+def test_unconfirmed_turn_gets_a_safe_reply_and_is_not_retried(monkeypatch, output, outcome):
     launches = []
     turn = _FakeTurn()
 
-    def read_reply(*_):
-        if output is None:
-            raise TimeoutError
-        return output
-
     monkeypatch.setattr(satellite_bridge.subprocess, "Popen", lambda *a, **k: launches.append(a) or turn)
-    monkeypatch.setattr(satellite_bridge, "_read_turn_reply", read_reply)
+    monkeypatch.setattr(satellite_bridge, "_read_turn_reply", lambda *_: output)
 
     reply = satellite_bridge.ask_jarvis("Set a reminder", "cloud")
     assert reply == satellite_bridge.TurnReply(satellite_bridge.UNCONFIRMED_REPLY, outcome)
     assert len(launches) == 1
     assert turn.killed is False
+
+
+def test_echo_can_check_a_delayed_reply_without_running_the_request_again(tmp_path, monkeypatch):
+    release = tmp_path / "release-reply"
+    sent_prefix = tmp_path / "sent-prefix"
+    release_cleanup = tmp_path / "release-cleanup"
+    script = """
+import sys
+import time
+from pathlib import Path
+
+release, sent, cleanup = map(Path, sys.argv[1:])
+print('{"ok":true,"speech":', end='', flush=True)
+sent.touch()
+while not release.exists():
+    time.sleep(0.01)
+print('"The call completed and the result was saved."}', flush=True)
+while not cleanup.exists():
+    time.sleep(0.01)
+"""
+    processes = []
+    popen = subprocess.Popen
+
+    def launch(_command, **options):
+        child = popen([sys.executable, "-c", script, str(release), str(sent_prefix), str(release_cleanup)],
+                      **options)
+        processes.append(child)
+        return child
+
+    monkeypatch.setattr(satellite_bridge.subprocess, "Popen", launch)
+    monkeypatch.setattr(satellite_bridge, "CHAT_REPLY_SECONDS", 0.5)
+    config = replace(CONFIG, allowed_ips=frozenset({"192.0.2.7", "192.0.2.8"}))
+    app = satellite_bridge.create_app(config)
+
+    def post(client, *messages):
+        result = client.post(CHAT, headers=HEADERS, json={"messages": [
+            {"role": role, "content": text} for role, text in messages
+        ]})
+        assert result.status_code == 200
+        return result.json()["choices"][0]["message"]["content"]
+
+    def user(text):
+        return "user", text
+
+    try:
+        with TestClient(app, client=("192.0.2.7", 50000)) as echo:
+            original = user("Place the fixture call.")
+            question = post(echo, original)
+            assert sent_prefix.exists()
+            assert question == satellite_bridge.PENDING_QUESTION
+            assert question.endswith("?")
+            followup = (original, ("assistant", question))
+            assert post(echo, *followup, user("Yes, please.")) == satellite_bridge.PENDING_REPLY
+            assert post(echo, *followup, user("No, thanks.")) == "Okay. You can say 'check my last request' later."
+            with TestClient(app, client=("192.0.2.8", 50400)) as other_echo:
+                assert post(other_echo, user("Check my last request.")) == "There's no delayed reply saved for this Echo."
+
+            release.touch()
+            deadline = time.monotonic() + 4
+            reply = satellite_bridge.PENDING_REPLY
+            while reply == satellite_bridge.PENDING_REPLY and time.monotonic() < deadline:
+                reply = post(echo, *followup, user("Yes."))
+                if reply == satellite_bridge.PENDING_REPLY:
+                    time.sleep(0.01)
+            assert reply == "The call completed and the result was saved."
+            assert post(echo, user("Check my last request.")) == reply
+            assert len(processes) == 1
+            assert processes[0].poll() is None
+    finally:
+        release.touch()
+        release_cleanup.touch()
+        for child in processes:
+            assert child.wait(timeout=5) == 0
+
+
+def test_yes_without_the_bridge_question_is_a_normal_jarvis_turn(chat):
+    client, turns = chat
+    result = client.post(CHAT, headers=HEADERS, json={"messages": [
+        {"role": "assistant", "content": "Should I use the second option?"},
+        {"role": "user", "content": "Yes."},
+    ]})
+    assert result.status_code == 200
+    assert turns == [("Yes.", "local")]
 
 
 def test_satellite_receives_cli_reply_while_child_finishes_cleanup(tmp_path, monkeypatch):

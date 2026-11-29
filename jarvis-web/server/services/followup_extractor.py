@@ -33,6 +33,13 @@ except ModuleNotFoundError as exc:
     from lib.deepwiki_context import DEEPWIKI_TOOL_NAMES, project_deepwiki_data
 
 try:
+    from voice_delivery import stored_voice_delivery
+except ModuleNotFoundError as exc:
+    if exc.name != 'voice_delivery':
+        raise
+    from lib.voice_delivery import stored_voice_delivery
+
+try:
     from external_results import (
         is_external_result,
         project_external_result,
@@ -690,7 +697,7 @@ FOLLOWUP_FIELDS: dict[str, list[str]] = {
         'gcal_synced', 'gcal_synced_count', 'reminders_created', 'reminders_total',
         'newly_created_count', 'reminders_reused', 'schedule_reference_time',
         'schedule_timezone', 'requested_when', 'needs_clarification',
-        'clarification_question', 'schedule_rejection_reason',
+        'clarification_question', 'schedule_rejection_reason', 'voice_delivery_conflict',
     ],
     'create_notification': ['id', 'title', 'source', 'mode', 'created_at', 'deduplicated', 'deliveries'],
     'acknowledge_alerts': ['alert_id', 'acknowledged', 'cleared_count'],
@@ -3013,7 +3020,7 @@ def _extract_deepwiki_followup(data: dict, key: str, value, max_candidates: int)
 
 _REMINDER_ROW_FIELDS = (
     'reminder_id', 'trigger_time', 'trigger_time_local', 'formatted_time',
-    'recurring', 'recurrence_rule', 'duplicate_suppressed', 'gcal_synced',
+    'recurring', 'recurrence_rule', 'duplicate_suppressed', 'gcal_synced', 'voice_delivery_conflict',
 )
 _REMINDER_SCHEDULE_FIELDS = (
     'kind', 'timezone', 'delay_seconds', 'date', 'time', 'weekday', 'day',
@@ -3021,11 +3028,43 @@ _REMINDER_SCHEDULE_FIELDS = (
 )
 
 
-def _reminder_scalars(payload: dict, fields) -> dict:
+_SCHEDULE_TASK_REQUEST_FIELDS = (
+    'action', 'task_id', 'name', 'task_type', 'query', 'workflow_id', 'when', 'timezone',
+    'mode', 'enabled', 'allow_overlap', 'max_retries', 'timeout_seconds', 'status', 'limit',
+)
+_SCHEDULE_TASK_PRIVATE_FIELDS = {'metadata', 'voice_delivery', 'delivery'}
+
+
+def _compact_selected_scalars(payload: dict, fields) -> dict:
     return {
         field: value for field in fields
         if (value := _compact_generic_scalar(field, payload.get(field))) is not None
     }
+
+
+def _compact_scheduling_request(tool: str, arguments: dict) -> dict:
+    if tool == 'create_reminder':
+        request = _compact_selected_scalars(arguments, ('title', 'description', 'when'))
+        if isinstance(arguments.get('schedule'), dict):
+            request['schedule'] = _compact_selected_scalars(arguments['schedule'], _REMINDER_SCHEDULE_FIELDS)
+    else:
+        request = _compact_selected_scalars(arguments, _SCHEDULE_TASK_REQUEST_FIELDS)
+    delivery = arguments.get('delivery')
+    if isinstance(delivery, dict):
+        mode = delivery.get('mode')
+        speaker = delivery.get('speaker')
+        if mode in ('origin', 'silent'):
+            request['delivery'] = {'mode': mode}
+        elif mode == 'speaker' and isinstance(speaker, str) and speaker.strip():
+            request['delivery'] = {'mode': mode, 'speaker': _truncate_followup_text(speaker.strip(), 200)}
+    return request
+
+
+def _compact_reminder_row(payload: dict) -> dict:
+    compact = _compact_selected_scalars(payload, _REMINDER_ROW_FIELDS)
+    if destination := stored_voice_delivery(payload):
+        compact['voice_delivery'] = destination
+    return compact
 
 
 def _compact_reminder_run(value: dict, arguments: dict, max_candidates: int, max_chars: int) -> dict:
@@ -3035,7 +3074,7 @@ def _compact_reminder_run(value: dict, arguments: dict, max_candidates: int, max
         'needs_clarification', 'clarification_question', 'schedule_rejection_reason',
         'requested_when', 'schedule_reference_time', 'schedule_timezone',
     )
-    compact = _reminder_scalars(payload, fields)
+    compact = _compact_selected_scalars(payload, fields)
     if failed:
         compact['ok'] = False
         if value.get('error_code') or payload.get('needs_clarification'):
@@ -3044,13 +3083,13 @@ def _compact_reminder_run(value: dict, arguments: dict, max_candidates: int, max
             compact['error'] = _truncate_followup_text(str(value['error']), 300)
     elif isinstance(value.get('ok'), bool):
         compact['ok'] = value['ok']
-    request = _reminder_scalars(arguments, ('title', 'description', 'when'))
-    if isinstance(arguments.get('schedule'), dict):
-        request['schedule'] = _reminder_scalars(arguments['schedule'], _REMINDER_SCHEDULE_FIELDS)
+    if not failed and (destination := stored_voice_delivery(payload)):
+        compact['voice_delivery'] = destination
+    request = _compact_scheduling_request('create_reminder', arguments)
     if request:
         compact['request'] = request
     if isinstance(payload.get('requested_schedule'), dict):
-        compact['requested_schedule'] = _reminder_scalars(
+        compact['requested_schedule'] = _compact_selected_scalars(
             payload['requested_schedule'], _REMINDER_SCHEDULE_FIELDS,
         )
     rows = payload.get('reminders')
@@ -3062,7 +3101,7 @@ def _compact_reminder_run(value: dict, arguments: dict, max_candidates: int, max
         compact['reminder_ids'] = ids[:366]
         compact['reminder_ids_total'] = len(ids)
         compact['reminders'] = [
-            _reminder_scalars(row, _REMINDER_ROW_FIELDS)
+            _compact_reminder_row(row)
             for row in rows[:max(1, min(max_candidates, 5))]
         ]
         compact['reminders_shown'] = len(compact['reminders'])
@@ -3070,7 +3109,7 @@ def _compact_reminder_run(value: dict, arguments: dict, max_candidates: int, max
         for field, row in (('first_reminder', rows[0] if rows else None),
                            ('last_reminder', rows[-1] if rows else None)):
             if row:
-                compact[field] = _reminder_scalars(row, _REMINDER_ROW_FIELDS)
+                compact[field] = _compact_reminder_row(row)
         if compact['reminders_truncated'] or len(ids) > len(compact['reminder_ids']):
             compact['followup_note'] = (
                 'Occurrence details are sampled; use list_reminders for omitted times or current state. '
@@ -3139,6 +3178,61 @@ def _extract_reminder_followup(data: dict, max_candidates: int, *, max_chars: in
         **({'followup_note': 'Some creation receipts were omitted; use list_reminders before acting on them.'}
            if len(selected) < len(runs) else {}),
     }
+
+
+def _compact_scheduled_task_run(value: dict, arguments: dict, max_candidates: int) -> dict:
+    payload = value.get('data') if isinstance(value.get('data'), dict) else value
+    compact = _extract_generic_followup({
+        field: item for field, item in payload.items()
+        if field != 'tasks' and field not in _SCHEDULE_TASK_PRIVATE_FIELDS
+    }, max_candidates)
+    destination = stored_voice_delivery(payload)
+    if destination is None and isinstance(task := payload.get('task'), dict):
+        destination = stored_voice_delivery(task.get('metadata'))
+    if destination is not None:
+        compact['voice_delivery'] = destination
+
+    tasks = payload.get('tasks')
+    if isinstance(tasks, list) and not compact.get('candidates'):
+        candidates = []
+        for task in tasks[:max_candidates]:
+            if not isinstance(task, dict):
+                continue
+            candidate = _generic_candidate_from_item({
+                field: item for field, item in task.items() if field not in _SCHEDULE_TASK_PRIVATE_FIELDS
+            })
+            if destination := stored_voice_delivery(task.get('metadata')) or stored_voice_delivery(task):
+                candidate['voice_delivery'] = destination
+            if candidate:
+                candidates.append(candidate)
+        if candidates:
+            compact.update(candidate_source='tasks', tasks_count=_generic_list_count(payload, 'tasks', tasks),
+                           candidates=candidates)
+            for source, field in (('title', 'title'), ('name', 'name'), ('url', 'top_url')):
+                if candidate_value := candidates[0].get(source):
+                    compact.setdefault(field, candidate_value)
+
+    if request := _compact_scheduling_request('schedule_task', arguments):
+        compact['request'] = request
+    return compact
+
+
+def _extract_scheduled_task_followup(data: dict, value: dict | list, max_candidates: int) -> dict:
+    runs = value if isinstance(value, list) else [value]
+    arguments = _successful_tool_trace_arguments(data, 'schedule_task')
+    paired = len(arguments) == len(runs)
+    start = max(0, len(runs) - 3)
+    results = []
+    for index, run in enumerate(runs[start:], start=start):
+        if isinstance(run, dict):
+            compact = _compact_scheduled_task_run(run, arguments[index] if paired else {}, max_candidates)
+            if compact:
+                results.append(compact)
+    if not results:
+        return {}
+    if len(runs) == 1:
+        return results[0]
+    return {'runs_count': len(runs), 'results': results, 'results_truncated': len(results) < len(runs)}
 
 
 def _restore_apify_trace_results(data: dict) -> dict:
@@ -3277,6 +3371,10 @@ def extract_followup_data(data: dict, max_candidates: int | None = None) -> dict
         if key in {'send_webhook', 'create_reminder'}:
             continue
         if key in FOLLOWUP_DATA_SKIP_KEYS:
+            continue
+        if key == 'schedule_task' and isinstance(value, (dict, list)):
+            if compact := _extract_scheduled_task_followup(data, value, max_candidates):
+                followup[key] = compact
             continue
         if key == 'workflow' and workflow_value:
             continue
@@ -3971,11 +4069,22 @@ def extract_followup_data(data: dict, max_candidates: int | None = None) -> dict
             ),
             'retries': err.get('retries', 0),
         }
-        # Include tool arguments so LLM can see what was passed when it failed
-        if isinstance(err.get('tool_args'), dict):
-            compact_args = _compact_request_arguments(err['tool_args'])
-            if compact_args:
-                error_info['tool_args'] = compact_args
+        arguments = err.get('tool_args')
+        arguments = arguments if isinstance(arguments, dict) else {}
+        failed_tool = error_info['tool_failed']
+        if failed_tool in ('create_reminder', 'schedule_task'):
+            # The Web error record stringifies nested fields. Use the structured
+            # trace for scheduling arguments and keep only reviewed fields.
+            trace = data.get('_tool_trace')
+            if isinstance(trace, list):
+                arguments = next((row['arguments'] for row in reversed(trace) if isinstance(row, dict)
+                                  and row.get('tool') == failed_tool and row.get('ok') is False
+                                  and isinstance(row.get('arguments'), dict)), arguments)
+            compact_args = _compact_scheduling_request(failed_tool, arguments)
+        else:
+            compact_args = _compact_request_arguments(arguments)
+        if compact_args:
+            error_info['tool_args'] = compact_args
         followup['error'] = error_info
 
     # Failed calls are absent from the successful tool payloads above. Keep

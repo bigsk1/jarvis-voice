@@ -6,7 +6,8 @@ Creates time-based reminders that trigger TTS notifications.
 Input: {
     "title": "Reminder title",
     "description": "Optional details",
-    "when": "Natural time expression (e.g., 'in 4 hours', 'tomorrow at 3pm', 'in 30 minutes')"
+    "when": "Natural time expression (e.g., 'in 4 hours', 'tomorrow at 3pm', 'in 30 minutes')",
+    "delivery": {"mode": "origin"}  # Optional voice destination
 }
 
 Output: {
@@ -49,6 +50,12 @@ from time_utils import (
     get_app_timezone,
     now_local,
     now_utc,
+)
+from voice_delivery import (
+    VoiceDeliveryError,
+    describe_voice_delivery,
+    resolve_voice_delivery,
+    stored_voice_delivery,
 )
 
 
@@ -185,7 +192,8 @@ def find_existing_reminder(cursor, title: str, trigger_time_utc: datetime, recur
 
 def create_single_reminder(title: str, description: str, trigger_time_local: datetime,
                            recurrence_rule: str = None, db_path: str = None,
-                           schedule_context: dict | None = None):
+                           schedule_context: dict | None = None, *,
+                           voice_delivery: str | None = None):
     """Create a single reminder in the database and sync to Google Calendar.
     
     Returns: dict with reminder details
@@ -210,6 +218,7 @@ def create_single_reminder(title: str, description: str, trigger_time_local: dat
         saved_utc = _parse_db_timestamp(existing['trigger_time'])
         assert saved_utc is not None
         saved_local = saved_utc.astimezone(get_app_timezone())
+        saved_delivery = stored_voice_delivery(existing['metadata'])
         return {
             "reminder_id": existing["reminder_id"],
             "trigger_time": existing["trigger_time"],
@@ -220,8 +229,14 @@ def create_single_reminder(title: str, description: str, trigger_time_local: dat
             "gcal_synced": False,
             "duplicate_suppressed": True,
             "duplicate_recent": existing["duplicate_recent"],
+            **({"voice_delivery": saved_delivery} if saved_delivery is not None else {}),
+            **({"voice_delivery_conflict": True}
+               if voice_delivery is not None and voice_delivery != saved_delivery else {}),
         }
-    
+
+    metadata_fields = dict(schedule_context or {})
+    if voice_delivery is not None:
+        metadata_fields['voice_delivery'] = voice_delivery
     cursor.execute("""
         INSERT INTO reminders (
             title, description, trigger_time, status,
@@ -235,7 +250,7 @@ def create_single_reminder(title: str, description: str, trigger_time_local: dat
         format_utc_db(trigger_time_utc),
         now_utc().isoformat(),
         recurrence_rule,
-        json.dumps(schedule_context) if schedule_context else None,
+        json.dumps(metadata_fields) if metadata_fields else None,
     ))
     
     reminder_id = cursor.lastrowid
@@ -260,12 +275,11 @@ def create_single_reminder(title: str, description: str, trigger_time_local: dat
             gcal_synced = True
             conn = sqlite3.connect(db_path)
             cursor = conn.cursor()
-            metadata_fields = {
-                **(schedule_context or {}),
+            metadata_fields.update({
                 "gcal_event_id": gcal_event_id,
                 "gcal_synced": True,
                 "gcal_synced_at": now_utc().isoformat()
-            }
+            })
             if gcal_result.get('gcal_calendar_id'):
                 metadata_fields['gcal_calendar_id'] = gcal_result['gcal_calendar_id']
             metadata = json.dumps(metadata_fields)
@@ -282,9 +296,17 @@ def create_single_reminder(title: str, description: str, trigger_time_local: dat
         "recurrence_rule": recurrence_rule,
         "gcal_synced": gcal_synced,
         "duplicate_suppressed": False,
+        **({"voice_delivery": voice_delivery} if voice_delivery is not None else {}),
         # Note: gcal_event_id intentionally excluded from response to prevent
         # LLM from speaking the long ID. It's stored in the database for sync purposes.
     }
+
+
+def _describe_saved_delivery(speech: str, destination: str | None) -> str:
+    """Describe the saved selection when a reminder has one."""
+    if destination is not None:
+        return f"{speech.rstrip('.')}. Scheduled {describe_voice_delivery(destination)}"
+    return speech
 
 
 def _require_reminder_timezone(when: str, scopes: ExitStack) -> bool:
@@ -357,7 +379,9 @@ def _run_main(scopes: ExitStack):
                 str(error), when=when, reference_time=reference_time,
             )))
             sys.exit(1)
-        
+
+        voice_delivery = resolve_voice_delivery(args.get('delivery'))
+
         # Get database path
         db = MemoryDB()
         db_path = db.db_path
@@ -376,6 +400,7 @@ def _run_main(scopes: ExitStack):
                     recurrence_rule=None,  # Individual reminders, not recurring
                     db_path=db_path,
                     schedule_context=schedule_context,
+                    voice_delivery=voice_delivery,
                 )
                 result.update(schedule_context)
                 reminders_created.append(result)
@@ -398,6 +423,12 @@ def _run_main(scopes: ExitStack):
                 speech = f"Created {num_reminders} reminders for '{title}': {first_date} through {last_date}"
             if gcal_synced_count > 0:
                 speech += f". All {gcal_synced_count} added to Google Calendar."
+
+            saved_deliveries = {reminder.get('voice_delivery') for reminder in reminders_created}
+            shared_delivery = next(iter(saved_deliveries)) if len(saved_deliveries) == 1 else None
+            speech = _describe_saved_delivery(speech, shared_delivery)
+            if any(reminder.get('voice_delivery_conflict') for reminder in reminders_created):
+                speech = f"{speech.rstrip('.')}. Existing reminders kept their saved voice delivery"
             
             print(json.dumps({
                 "ok": True,
@@ -412,6 +443,7 @@ def _run_main(scopes: ExitStack):
                     "first_reminder": reminders_created[0],
                     "last_reminder": reminders_created[-1],
                     "gcal_synced_count": gcal_synced_count,
+                    **({"voice_delivery": shared_delivery} if shared_delivery is not None else {}),
                     **schedule_context,
                 }
             }))
@@ -426,6 +458,7 @@ def _run_main(scopes: ExitStack):
                 recurrence_rule=recurrence_rule,
                 db_path=db_path,
                 schedule_context=schedule_context,
+                voice_delivery=voice_delivery,
             )
             result.update(schedule_context)
             
@@ -439,6 +472,14 @@ def _run_main(scopes: ExitStack):
             
             if result.get('gcal_synced'):
                 speech += ". Also added to Google Calendar."
+            saved_delivery = result.get('voice_delivery')
+            if result.get('voice_delivery_conflict'):
+                if saved_delivery is None:
+                    speech += ". The existing reminder still uses the default voice delivery"
+                else:
+                    speech += f". The existing reminder is still scheduled {describe_voice_delivery(saved_delivery)}"
+            else:
+                speech = _describe_saved_delivery(speech, saved_delivery)
             
             print(json.dumps({
                 "ok": True,
@@ -446,6 +487,18 @@ def _run_main(scopes: ExitStack):
                 "data": result
             }))
         
+    except VoiceDeliveryError as error:
+        clarification = str(error)
+        print(json.dumps({
+            "ok": False,
+            "error": clarification,
+            "error_code": "invalid_voice_delivery",
+            "retry_safe": False,
+            "completion": "rejected",
+            "speech": clarification,
+            "data": {"needs_clarification": True, "clarification_question": clarification},
+        }))
+        sys.exit(1)
     except Exception as e:
         print(json.dumps({
             "ok": False,

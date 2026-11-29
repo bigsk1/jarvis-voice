@@ -284,9 +284,8 @@ class ProactiveManager {
       reminder.description || ''
     );
     
-    // Docker has no host speaker, so route proactive speech through the
-    // browser. Native installs keep using their existing local speaker path.
-    if (this._shouldPlayBrowserTTS()) {
+    // Explicit reminder destinations, including silence, are handled by the scheduler.
+    if (this._shouldPlayBrowserTTS() && !this._hasSavedReminderVoiceDelivery(reminder.metadata)) {
       const message = `Reminder: ${reminder.title}. ${reminder.description || ''}`;
       this.app._generateAndPlayTTS(message);
     }
@@ -301,6 +300,16 @@ class ProactiveManager {
 
   _shouldPlayBrowserTTS() {
     return this.app.deployment === 'docker' && this.app.audioEnabled;
+  }
+
+  _hasSavedReminderVoiceDelivery(metadata) {
+    try {
+      const parsed = typeof metadata === 'string' ? JSON.parse(metadata) : metadata;
+      const destination = parsed?.voice_delivery;
+      return typeof destination === 'string' && /^[a-z][a-z0-9_]{0,31}$/.test(destination);
+    } catch {
+      return false;
+    }
   }
   
   _showBrowserNotification(title, body, severity = 'medium') {

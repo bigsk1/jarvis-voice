@@ -35,6 +35,7 @@ from tool_child_environment import restrict_child_environment
 from tool_logger import get_logger
 from tool_progress import parse_tool_progress
 from tool_search_runtime import search_tools_runtime
+from voice_delivery import VOICE_DELIVERY_ENV, export_voice_delivery_context
 
 from lib.prompt_guard_observer import review_tool_result
 from lib.prompt_guard_policy import export_prompt_guard_context
@@ -705,6 +706,12 @@ class ToolExecutor:
                     from lib.watch_state.authority import export_writer_context
 
                     tool_env['JARVIS_INTERNAL_WATCH_WRITER'] = export_writer_context()
+                tool_env.pop(VOICE_DELIVERY_ENV, None)
+                tool_env.pop(f'JARVIS_OVERRIDE_{VOICE_DELIVERY_ENV}', None)
+                if tool_name in {'schedule_task', 'create_reminder'}:
+                    voice_context = export_voice_delivery_context()
+                    if voice_context is not None:
+                        tool_env[VOICE_DELIVERY_ENV] = voice_context
                 from tool_process import run_local_process
                 stdout, stderr, cancelled = run_local_process(
                     cmd, input_json, python_script=tool_script.suffix == '.py', cwd=self.skills_dir,

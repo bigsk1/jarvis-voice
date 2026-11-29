@@ -4,13 +4,14 @@ import json
 import os
 import sqlite3
 import sys
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / 'lib'))
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / 'orchestrator'))
-from config_loader import config_scope, load_config, get_config_value, get_active_config_mode
+from config_loader import config_scope, get_active_config_mode, get_config_value, load_config
 from memory_db import get_memory_db
 from schedule_parser import calculate_next_run, parse_schedule_expression
 from time_utils import format_utc_db, now_utc
@@ -471,7 +472,7 @@ class ScheduledTaskManager:
         conn.close()
         return [dict(row) for row in rows]
 
-    def acquire_lock(self, task_id: int, owner: str) -> bool:
+    def acquire_lock(self, task_id: int, owner: str, *, scheduled_for: str) -> bool:
         conn = sqlite3.connect(self.db.db_path)
         cursor = conn.cursor()
         now = datetime.now().isoformat()
@@ -481,7 +482,9 @@ class ScheduledTaskManager:
             WHERE id = ?
               AND mode = ?
               AND (lock_owner IS NULL OR lock_owner = '')
-        """, (owner, now, now, task_id, self.mode))
+              AND next_run_at = ?
+              AND (enabled = 1 OR last_status = ?)
+        """, (owner, now, now, task_id, self.mode, scheduled_for, self.RUN_ONCE_PENDING_STATUS))
         conn.commit()
         ok = cursor.rowcount > 0
         conn.close()
@@ -597,36 +600,6 @@ class ScheduledTaskManager:
         finally:
             conn.close()
 
-    def release_lock_and_update(self, task_id: int, *, status: str, error: str | None = None,
-                                duration_ms: float | None = None, summary: str | None = None,
-                                next_run_at: str | None = None):
-        conn = sqlite3.connect(self.db.db_path)
-        cursor = conn.cursor()
-        cursor.execute("""
-            UPDATE scheduled_tasks
-            SET lock_owner = NULL,
-                lock_acquired_at = NULL,
-                last_run_at = ?,
-                next_run_at = ?,
-                last_status = ?,
-                last_error = ?,
-                last_duration_ms = ?,
-                last_result_summary = ?,
-                updated_at = ?
-            WHERE id = ?
-        """, (
-            datetime.now().isoformat(),
-            next_run_at,
-            status,
-            error,
-            duration_ms,
-            summary,
-            datetime.now().isoformat(),
-            task_id
-        ))
-        conn.commit()
-        conn.close()
-
     def create_run(self, task_id: int, *, status: str = 'running', metadata: dict[str, Any] | None = None) -> int:
         conn = sqlite3.connect(self.db.db_path)
         cursor = conn.cursor()
@@ -639,40 +612,66 @@ class ScheduledTaskManager:
         conn.close()
         return run_id
 
-    def finish_run(self, run_id: int, *, status: str, mode: str | None = None, provider: str | None = None,
-                   model: str | None = None, workflow_id: str | None = None, tools_used: list[str] | None = None,
-                   speech: str | None = None, raw_llm_response: str | None = None,
-                   result_data: dict[str, Any] | None = None, error: str | None = None,
-                   duration_ms: float | None = None, completion_guard_applied: bool = False,
-                   feedback_collected: bool = False, metadata: dict[str, Any] | None = None):
-        conn = sqlite3.connect(self.db.db_path)
-        cursor = conn.cursor()
-        cursor.execute("""
-            UPDATE scheduled_task_runs
-            SET finished_at = ?, status = ?, mode = ?, provider = ?, model = ?, workflow_id = ?,
-                tools_used = ?, speech = ?, raw_llm_response = ?, result_data = ?, error = ?,
-                duration_ms = ?, completion_guard_applied = ?, feedback_collected = ?, metadata = ?
-            WHERE id = ?
-        """, (
-            datetime.now().isoformat(),
-            status,
-            mode,
-            provider,
-            model,
-            workflow_id,
-            json.dumps(tools_used or []),
-            speech,
-            raw_llm_response,
-            json.dumps(result_data or {}),
-            error,
-            duration_ms,
-            1 if completion_guard_applied else 0,
-            1 if feedback_collected else 0,
-            json.dumps(metadata or {}),
-            run_id
-        ))
-        conn.commit()
-        conn.close()
+    def finish_run(
+        self, task_id: int, run_id: int, owner: str, *,
+        scheduled_for: str, next_run_at: str | None, status: str,
+        mode: str | None = None, provider: str | None = None, model: str | None = None,
+        workflow_id: str | None = None, tools_used: list[str] | None = None,
+        speech: str | None = None, raw_llm_response: str | None = None,
+        result_data: dict[str, Any] | None = None, error: str | None = None,
+        duration_ms: float | None = None, completion_guard_applied: bool = False,
+        feedback_collected: bool = False, metadata: dict[str, Any] | None = None,
+        summary: str | None = None,
+    ) -> bool:
+        """Finish an owned run and advance its schedule in the same transaction."""
+        now = datetime.now().isoformat()
+        with closing(sqlite3.connect(self.db.db_path)) as conn, conn:
+            released = conn.execute("""
+                UPDATE scheduled_tasks
+                SET lock_owner = NULL, lock_acquired_at = NULL, last_run_at = ?,
+                    next_run_at = CASE
+                        WHEN last_status = ? OR next_run_at IS NOT ? THEN next_run_at ELSE ? END,
+                    last_status = CASE
+                        WHEN last_status IN ('cancelled', ?) THEN last_status ELSE ? END,
+                    last_error = ?, last_duration_ms = ?, last_result_summary = ?, updated_at = ?
+                WHERE id = ? AND mode = ? AND lock_owner = ?
+                  AND EXISTS (
+                      SELECT 1 FROM scheduled_task_runs
+                      WHERE id = ? AND task_id = scheduled_tasks.id
+                        AND status = 'running' AND finished_at IS NULL
+                  )
+            """, (
+                now, self.RUN_ONCE_PENDING_STATUS, scheduled_for, next_run_at,
+                self.RUN_ONCE_PENDING_STATUS, status, error, duration_ms, summary, now,
+                task_id, self.mode, owner, run_id,
+            )).rowcount > 0
+            if not released:
+                return False
+
+            cursor = conn.execute("""
+                UPDATE scheduled_task_runs
+                SET finished_at = ?, status = ?, mode = ?, provider = ?, model = ?, workflow_id = ?,
+                    tools_used = ?, speech = ?, raw_llm_response = ?, result_data = ?, error = ?,
+                    duration_ms = ?, completion_guard_applied = ?, feedback_collected = ?, metadata = ?
+                WHERE id = ?
+            """, (
+                now, status, mode, provider, model, workflow_id, json.dumps(tools_used or []),
+                speech, raw_llm_response, json.dumps(result_data or {}), error, duration_ms,
+                1 if completion_guard_applied else 0, 1 if feedback_collected else 0,
+                json.dumps(metadata or {}), run_id,
+            ))
+            if not cursor.rowcount:
+                raise RuntimeError("Owned scheduled run was not updated")
+            return True
+
+    def record_run_notifications(self, run_id: int, notifications: list[dict[str, Any]]) -> None:
+        """Record delivery results independently of the finished task outcome."""
+        with closing(sqlite3.connect(self.db.db_path)) as conn, conn:
+            conn.execute("""
+                UPDATE scheduled_task_runs
+                SET metadata = json_set(COALESCE(metadata, '{}'), '$.notifications', json(?))
+                WHERE id = ? AND finished_at IS NOT NULL
+            """, (json.dumps(notifications), run_id))
 
     def list_runs(self, task_id: int, limit: int = 20) -> list[dict[str, Any]]:
         if not self.get_task(task_id):

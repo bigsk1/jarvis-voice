@@ -1,7 +1,7 @@
 {
   "enabled": true,
   "name": "schedule_task",
-  "description": "Create, list, update, or cancel scheduled Jarvis tasks. Use when the user wants Jarvis to run a future one-time or recurring query or workflow like daily status reports, periodic checks, or scheduled emails. Supports natural schedule phrases like 'tomorrow at 1pm', 'April 4th at 4pm', '4/4 at 4pm', '04/04/2026 at 4pm', 'every day at 10am', 'every weekday at 9am', and 'every 6 hours'.",
+  "description": "Create, list, update, or cancel scheduled Jarvis tasks. Use for future one-time or recurring queries or workflows, including daily status reports, periodic checks, and scheduled emails. Supports natural schedules like 'tomorrow at 1pm', 'April 4th at 4pm', 'every weekday at 9am', 'every 6 hours', or 'in ten minutes check the weather'. Separate when the task runs, what it does, and where to speak its result (native speaker or satellite Echo). Create the schedule now. Jarvis runs the task when it is due. Use create_reminder for a message to deliver later without running a query.",
   "script": "schedule_task.py",
   "parameters": {
     "type": "object",
@@ -59,7 +59,7 @@
       },
       "timeout_seconds": {
         "type": "integer",
-        "description": "Maximum run time before timeout."
+        "description": "Maximum run time before timeout. Leave enough time for long tools, including dialing, waiting for a phone call to end, and saving its results. Use at least 1350 seconds for a scheduled phone call unless the user specified a shorter limit."
       },
       "status": {
         "type": "string",
@@ -73,6 +73,16 @@
       "metadata": {
         "type": "object",
         "description": "Optional task metadata."
+      },
+      "delivery": {
+        "type": "object",
+        "description": "Spoken result destination at run time. Omit on create to use the originating voice device, when known. Choose speaker for an explicitly requested room or device. Choose silent if the user wants no speech at run time, while still running the task and keeping its result. On updates, omit to preserve existing delivery.",
+        "properties": {
+          "mode": {"type": "string", "enum": ["origin", "speaker", "silent"]},
+          "speaker": {"type": "string", "description": "The requested room or speaker's name. Supply only with mode=speaker."}
+        },
+        "required": ["mode"],
+        "additionalProperties": false
       }
     },
     "required": ["action"]
@@ -80,7 +90,7 @@
   "permissions": {
     "dangerous": false,
     "bash": false,
-    "network": false,
+    "network": true,
     "filesystem": false,
     "auto_approve": true
   }

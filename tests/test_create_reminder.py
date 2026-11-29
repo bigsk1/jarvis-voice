@@ -22,8 +22,11 @@ from zoneinfo import ZoneInfo
 
 PROJECT_ROOT = Path(__file__).parent.parent.resolve()
 sys.path.insert(0, str(PROJECT_ROOT))
+sys.path.insert(0, str(PROJECT_ROOT / "lib"))
 
-from skills.create_reminder import (
+from voice_delivery import UNCONFIGURED_ECHO, VOICE_DELIVERY_ENV  # noqa: E402
+
+from skills.create_reminder import (  # noqa: E402
     create_single_reminder,
     format_local_time,
     main,
@@ -442,6 +445,66 @@ class ReminderCreationIntegrationTests(unittest.TestCase):
         self.post.assert_called_once()
         self.assertEqual(self.post.call_args.kwargs["json"]["reminder"]["trigger_time"],
                          "2026-10-16T19:00:00Z")
+
+    def test_reminder_saves_voice_destination_through_calendar_sync_and_deduplication(self):
+        self.post.return_value.ok = True
+        self.post.return_value.json.return_value = {"ok": True, "gcal_event_id": "test-event"}
+        config = {
+            "JARVIS_NATIVE_SPEAKER_NAME": "office",
+            "JARVIS_ECHO_SPEAKERS": "{}",
+            "N8N_JARVIS_WEBHOOK_URL": "https://example.test/hook",
+        }
+        self.arguments["delivery"] = {"mode": "speaker", "speaker": "office"}
+        with (patch.dict(self.configuration, config),
+              patch("voice_delivery.get_config_value", side_effect=self.configuration.get),
+              patch.dict(os.environ, {VOICE_DELIVERY_ENV: ""})):
+            first = self.run_main()
+            self.arguments["delivery"] = {"mode": "silent"}
+            duplicate = self.run_main()
+
+        self.assertTrue(first["ok"])
+        self.assertEqual(first["data"]["voice_delivery"], "native")
+        self.assertIn("Google Calendar. Scheduled on the office speaker", first["speech"])
+        self.assertEqual(duplicate["data"]["reminder_id"], first["data"]["reminder_id"])
+        self.assertEqual(duplicate["data"]["voice_delivery"], "native")
+        self.assertTrue(duplicate["data"]["voice_delivery_conflict"])
+        self.assertIn("on the office speaker", duplicate["speech"])
+        rows = self.saved_rows()
+        self.assertEqual(len(rows), 1)
+        metadata = json.loads(rows[0]["metadata"])
+        self.assertEqual(metadata["voice_delivery"], "native")
+        self.assertEqual(metadata["gcal_event_id"], "test-event")
+        self.post.assert_called_once()
+
+    def test_unknown_voice_destination_requests_clarification_before_any_write(self):
+        self.arguments["delivery"] = {"mode": "speaker", "speaker": "upstairs"}
+        output = io.StringIO()
+        with (patch("voice_delivery.get_config_value", side_effect=self.configuration.get),
+              patch.dict(os.environ, {VOICE_DELIVERY_ENV: ""}),
+              patch("skills.create_reminder.MemoryDB") as database,
+              patch("sys.argv", ["create_reminder.py", json.dumps(self.arguments)]),
+              redirect_stdout(output), self.assertRaises(SystemExit)):
+            main()
+
+        result = json.loads(output.getvalue())
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error_code"], "invalid_voice_delivery")
+        self.assertFalse(result["retry_safe"])
+        self.assertEqual(result["speech"], result["data"]["clarification_question"])
+        database.assert_not_called()
+        self.post.assert_not_called()
+
+    def test_reminder_from_unregistered_echo_saves_native_destination(self):
+        context = json.dumps({"origin": UNCONFIGURED_ECHO, "request": "Remind me tomorrow", "recent": []})
+        with (patch("voice_delivery.get_config_value", side_effect=self.configuration.get),
+              patch("decisions.decisions_enabled", return_value=False),
+              patch.dict(os.environ, {VOICE_DELIVERY_ENV: context})):
+            receipt = self.run_main()
+
+        self.assertTrue(receipt["ok"])
+        self.assertEqual(receipt["data"]["voice_delivery"], "native")
+        row, = self.saved_rows()
+        self.assertEqual(json.loads(row["metadata"])["voice_delivery"], "native")
 
     def test_mixed_notification_and_appointment_times_fail_before_database_access(self):
         for when in (

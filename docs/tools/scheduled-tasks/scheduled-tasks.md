@@ -58,6 +58,7 @@ What works now:
   - `bin/restart-services`
   - `services/self_healing_daemon.py`
 - per-task post-run notifications:
+  - spoken results on the originating or chosen voice speaker
   - email on success / failure using contact names from `config/contacts.json`
   - alert on failure
   - webhook on success / failure using named webhooks
@@ -129,6 +130,24 @@ The goal is not just "run a command later." The goal is:
 - make schedules inspectable and manageable
 
 ## Example Use Cases
+
+### Spoken results
+
+- "Hey Jarvis, in ten minutes check the weather" saves the originating voice speaker.
+- "Hey Jarvis, in an hour check the Bitcoin price and tell me in the office"
+  selects the office speaker.
+- "Hey Jarvis, in an hour call Boss Test about dinner. No speech" saves the
+  result normally and silences both progress and result audio for that run.
+
+The delivery destination is saved with the task. Spoken queries use the
+wake-word response style and target length. Longer workflow replies use the
+same speech condenser after the workflow finishes. Playback caps the reply at
+twice the target and points you to Scheduled Tasks when the cap or the
+condenser's input window leaves part of the reply out.
+Jarvis saves the full result and updates the schedule before preparing audio,
+then adds the delivery outcome to run history. A restart during playback
+leaves the result and schedule in place. See [voice satellite setup](../../VOICE_SATELLITE.md)
+for Echo delivery.
 
 ### Daily workflow
 
