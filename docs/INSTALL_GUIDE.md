@@ -1096,6 +1096,11 @@ nano config/cloud.env
 # Look for TRIGGER_THRESHOLD (default 0.2, try 0.15 for more sensitive; higher = less sensitive)
 ```
 
+**Native wake listener triggers on nearby speech:** Check the score on the `Wake word detected`
+line in the wake terminal. Raise `TRIGGER_THRESHOLD` in the mode's config a little at a time
+(try `0.30` to `0.40`), restart the wake listener, and test “Hey Jarvis” from where you normally
+speak. To dismiss an accidental wake quietly, say “I didn't call you” when the host mic opens.
+
 ### Service Issues
 
 **Service fails to start:**

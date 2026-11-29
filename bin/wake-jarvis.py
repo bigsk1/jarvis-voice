@@ -59,7 +59,6 @@ BLOCK_SIZE = get_int("BLOCK_SIZE", 1024)
 CHANNELS = get_int("CHANNELS", 1)
 
 ARM_GRACE_SEC = get_float("ARM_GRACE_SEC", 1.0)
-last_arm_ts = 0.0
 
 TRIGGER_THRESHOLD = get_float("TRIGGER_THRESHOLD", 0.2)
 HIT_FRAMES_REQUIRED = get_int("HIT_FRAMES_REQUIRED", 4)
@@ -147,9 +146,9 @@ if in_dev is None:
 # ---- state / sync ----
 armed = True
 consec_hits = 0
+trigger_score = 0.0
 trigger_evt = threading.Event()
 stream = None
-lock = threading.Lock()
 
 def build_stream():
     return sd.InputStream(
@@ -161,15 +160,9 @@ def build_stream():
         device=in_dev,
     )
 
-def audio_callback(indata, _frames, _time_info, status):
-    global armed, consec_hits
-    if status:
-        pass
+def audio_callback(indata, _frames, _time_info, _status):
+    global armed, consec_hits, trigger_score
     if not armed:
-        return
-    
-    # Settle-time guard
-    if (time.time() - last_arm_ts) < ARM_GRACE_SEC:
         return
 
     mono_f32 = indata[:, 0].astype(np.float32, copy=False)
@@ -193,6 +186,7 @@ def audio_callback(indata, _frames, _time_info, status):
         if consec_hits >= HIT_FRAMES_REQUIRED:
             armed = False
             consec_hits = 0
+            trigger_score = prob
             trigger_evt.set()
     else:
         if consec_hits > 0:
@@ -238,7 +232,12 @@ def run_question_with_head_keepalive(command):
         keepalive.join(timeout=1.0)
 
 def handle_trigger():
-    print("🟢🟢🟢  Wake word detected → Q&A… 🟢🟢🟢", flush=True)
+    global armed, oww
+    print(
+        f"🟢🟢🟢  Wake word detected (score {trigger_score:.3f}, "
+        f"threshold {TRIGGER_THRESHOLD:.3f}) → Q&A… 🟢🟢🟢",
+        flush=True,
+    )
     emit_head_event("listen")
     stop_stream()
 
@@ -277,19 +276,23 @@ def handle_trigger():
         print("🛑 Wake loop stopped by voice command.")
         return False
 
-    # Cooldown + re-arm
-    time.sleep(COOLDOWN_AFTER_QA)
-    with lock:
-        global armed, last_arm_ts
-        armed = True
-        last_arm_ts = time.time()
-        start_stream()
+    # Model.reset() in openWakeWord 0.4 clears scores but retains audio features and VAD state.
+    ready_at = time.monotonic() + COOLDOWN_AFTER_QA
+    oww = Model(vad_threshold=VAD_THRESHOLD)
+    time.sleep(max(0.0, ready_at - time.monotonic()))
+    start_stream()
+    time.sleep(max(0.0, ARM_GRACE_SEC))
+    armed = True
     emit_head_event("sleep")
-    print("🟡 Re-armed, listening again 🎙️  Say --> Hey Jarvis")
+    print("🟡 Re-armed, listening again 🎙️  Say --> Hey Jarvis", flush=True)
     return True
 
 def main():
-    print(f"🎙️  Listening for '{WAKE_MODEL.replace('_',' ')}'... Ctrl+C to quit.")
+    print(
+        f"🎙️  Listening for '{WAKE_MODEL.replace('_', ' ')}' "
+        f"(threshold {TRIGGER_THRESHOLD:.3f})... Ctrl+C to quit.",
+        flush=True,
+    )
     satellite = None
     try:
         satellite = start_satellite('cloud')

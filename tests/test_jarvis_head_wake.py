@@ -28,6 +28,10 @@ def _load_wake_module(monkeypatch, script_name: str):
     head_events = types.ModuleType("head_events")
     head_events.emit = lambda _event: False
 
+    satellite_launcher = types.ModuleType("satellite_launcher")
+    satellite_launcher.start_satellite = lambda _mode: None
+    satellite_launcher.stop_satellite = lambda _process: None
+
     sounddevice = types.ModuleType("sounddevice")
     sounddevice.query_devices = lambda: [{"name": "Test microphone", "max_input_channels": 1}]
     sounddevice.default = types.SimpleNamespace(device=(0, 0))
@@ -64,6 +68,7 @@ def _load_wake_module(monkeypatch, script_name: str):
     stubs = {
         "config_loader": config_loader,
         "head_events": head_events,
+        "satellite_launcher": satellite_launcher,
         "sounddevice": sounddevice,
         "openwakeword": openwakeword,
         "openwakeword.model": openwakeword_model,
@@ -101,6 +106,42 @@ def test_normal_rearm_emits_listen_then_sleep(monkeypatch, script_name):
 
     assert wake.handle_trigger() is True
     assert steps == ["listen", "stop_stream", "say", "ask", "start_stream", "sleep"]
+
+
+@pytest.mark.parametrize("script_name", ["wake-jarvis.py", "wake-jarvis-local.py"])
+def test_rearm_drops_old_detector_and_accepts_a_new_wake(monkeypatch, capsys, script_name):
+    wake = _load_wake_module(monkeypatch, script_name)
+    frame = wake.np.full((wake.BLOCK_SIZE, 1), 0.1, dtype=wake.np.float32)
+
+    def send_frame():
+        wake.audio_callback(frame.copy(), len(frame), None, None)
+
+    previous = wake.oww
+    previous.predict = lambda _audio: {wake.WAKE_MODEL: 0.8}
+    for _ in range(wake.HIT_FRAMES_REQUIRED):
+        send_frame()
+    assert wake.trigger_evt.is_set()
+    wake.trigger_evt.clear()
+
+    scores = iter([0.0] + [0.9] * wake.HIT_FRAMES_REQUIRED)
+    fresh = types.SimpleNamespace(predict=lambda _audio: {wake.WAKE_MODEL: next(scores)})
+    wake.Model = lambda **_kwargs: fresh
+    wake.stop_stream = lambda: None
+    wake.start_stream = send_frame
+    monkeypatch.setattr(wake.time, "sleep", lambda _seconds: send_frame())
+    monkeypatch.setattr(wake.subprocess, "run", lambda *_args, **_kwargs: _Result(0))
+
+    assert wake.handle_trigger() is True
+    assert wake.oww is fresh
+    assert "score 0.800, threshold 0.200" in capsys.readouterr().out
+    assert not wake.trigger_evt.is_set()
+    send_frame()
+    assert wake.consec_hits == 0
+
+    for _ in range(wake.HIT_FRAMES_REQUIRED):
+        send_frame()
+    assert wake.trigger_evt.is_set()
+    assert wake.trigger_score == 0.9
 
 
 @pytest.mark.parametrize("script_name", ["wake-jarvis.py", "wake-jarvis-local.py"])

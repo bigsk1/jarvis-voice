@@ -34,6 +34,8 @@ def write_executable(path: Path, body: str) -> None:
         ("stop", 1, "played:Okay, stopping wake word listening.", 20),
         ("farewell", 1, "capture", 0),
         ("initial-farewell", 0, None, 0),
+        ("initial-dismissal", 0, None, 0),
+        ("dismissal", 1, "capture", 0),
         ("statement", 0, "played:See you tomorrow.", 0),
         ("disabled", 0, "played:Did you mean tomorrow?", 0),
         ("custom-window", 1, "played:See you tomorrow.", 0),
@@ -80,6 +82,8 @@ case "$1" in
         if [[ "$4" != *-followup-* ]]; then
             if [[ "$TEST_SCENARIO" == "initial-farewell" ]]; then
                 echo 'Bye.'
+            elif [[ "$TEST_SCENARIO" == "initial-dismissal" ]]; then
+                echo 'Hey, I didn’t call you.'
             else
                 echo 'Remind me to water the plants.'
             fi
@@ -87,6 +91,8 @@ case "$1" in
             echo 'Stop listening.'
         elif [[ "$TEST_SCENARIO" == "farewell" ]]; then
             echo 'Goodbye!'
+        elif [[ "$TEST_SCENARIO" == "dismissal" ]]; then
+            echo 'I did not call you.'
         elif [[ "$TEST_SCENARIO" == "delivery-clarification" ]]; then
             echo 'Office, please.'
         elif [[ "$4" == *-followup-2.wav ]]; then
@@ -205,7 +211,7 @@ esac
             _, stderr = process.communicate(timeout=5)
         assert (observed[-1] if observed else None) == last_event, stderr
         assert process.returncode == exit_status, stderr
-    assert cleaned.exists() is (scenario != "initial-farewell")
+    assert cleaned.exists() is (scenario not in {"initial-farewell", "initial-dismissal"})
     final_events = events.read_text().splitlines() if events.exists() else []
     assert (final_events[-1] if final_events else None) == last_event
     assert final_events.count("capture") == captures

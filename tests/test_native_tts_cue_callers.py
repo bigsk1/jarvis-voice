@@ -148,7 +148,7 @@ def test_wake_greeting_normalizes_using_effective_provider(script_name, provider
     questions = Mock(return_value=SimpleNamespace(returncode=20))
     if provider is not None:
         values["TTS_PROVIDER"] = provider
-    namespace = {
+    namespace: dict[str, object] = {
         "get_config_value": lambda key, default=None: values.get(key, default),
         "normalize_tts_text": normalize_tts_text,
         "configured_speech_tag_options": configured_speech_tag_options,
@@ -156,13 +156,17 @@ def test_wake_greeting_normalizes_using_effective_provider(script_name, provider
         "run_question_with_head_keepalive": questions,
         "stop_stream": lambda: None,
         "emit_head_event": lambda _event: None,
+        "trigger_score": 0.8,
+        "TRIGGER_THRESHOLD": 0.2,
         "SAY": "test-say-script",
         "ASK": "test-question-script",
         "sys": sys,
     }
     exec(compile(ast.Module(body=[handler], type_ignores=[]), str(path), "exec"), namespace)
 
-    assert namespace["handle_trigger"]() is False
+    handle_trigger = namespace["handle_trigger"]
+    assert callable(handle_trigger)
+    assert handle_trigger() is False
     assert questions.call_args.args[0][-2:] == ["test-question-script", "--wake-session"]
 
     speech = run.call_args.args[0][1]
