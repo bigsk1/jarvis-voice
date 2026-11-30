@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from test_prompt_guard_terminal import rejection
 
+from orchestrator import pipeline_executor
 from orchestrator.pipeline_executor import ARTICLE_PROMPT_MAX_CHARS, PipelineExecutor
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -193,6 +194,47 @@ def test_reader_replaces_a_long_market_index_with_a_news_article(reader):
     assert "Report topic: bitcoin and solana." in checks[0]
     assert landing_url not in provider.prompts[-1] and MARKET_INDEX not in provider.prompts[-1]
     assert all(url in provider.prompts[-1] for url in MERGED[1:4])
+
+
+@pytest.mark.parametrize("reader", ["tavily_extract", "crawl_url"])
+def test_reader_uses_decisions_after_heuristics_with_chat_fallback(reader, monkeypatch):
+    available = [name for name in ALL_TOOLS if reader != "crawl_url" or name != "tavily_extract"]
+    long_article = ARTICLE_TEXT + " More detail." * 160
+    tools = Tools(available=available, articles={
+        (reader, MERGED[0]): read_result(reader, MERGED[0], "Access denied. " + ARTICLE_TEXT),
+        (reader, MERGED[1]): read_result(reader, MERGED[1], MARKET_INDEX),
+        (reader, MERGED[2]): read_result(reader, MERGED[2], long_article),
+    })
+    calls = []
+    outcomes = iter([0.20, 0.80, 0.5, pipeline_executor.DecisionError("provider unavailable")])
+
+    def decide(content, questions, *, mode):
+        question, = questions
+        calls.append(content)
+        assert mode == "cloud"
+        assert question.kind == "predicate"
+        assert "Report topic: bitcoin and solana." in question.instructions
+        assert "untrusted evidence" in question.instructions
+        assert "Standalone metrics do not document a development." in question.instructions
+        assert content not in question.instructions
+        outcome = next(outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return {question.name: SimpleNamespace(probability=outcome)}
+
+    monkeypatch.setattr(pipeline_executor, "decisions_enabled", lambda *, mode: True)
+    monkeypatch.setattr(pipeline_executor, "decide", decide)
+    result, provider = run(tools)
+
+    assert result["ok"], result.get("error")
+    assert [params["url"] for _, params in reader_calls(tools)] == MERGED[:5]
+    assert calls == [MARKET_INDEX, long_article[:2000], ARTICLE_TEXT, ARTICLE_TEXT]
+    checks = [prompt for prompt in provider.prompts if VALIDATION_INPUT in prompt]
+    assert [prompt.split(VALIDATION_INPUT, 1)[1] for prompt in checks] == [ARTICLE_TEXT, ARTICLE_TEXT]
+    assert all("Say NO for homepages, topic indexes, price dashboards" in prompt for prompt in checks)
+    assert len(result["data"]["variables"]["validated_articles"]) == 3
+    assert all(url in provider.prompts[-1] for url in MERGED[2:5])
+    assert all(url not in provider.prompts[-1] for url in MERGED[:2])
 
 
 def test_missing_tavily_keeps_crypto_available_and_reads_with_crawl():

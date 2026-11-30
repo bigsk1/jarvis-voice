@@ -38,6 +38,20 @@ def test_builder_rejects_conditions_that_runtime_would_fail_open(condition):
     assert any(item["path"].startswith("steps[0].condition") for item in errors)
 
 
+@pytest.mark.parametrize(("validation", "valid"), [
+    ({"type": "llm", "llm_prompt": "Is this an article?", "llm_backend": "decisions"}, True),
+    ({"type": "hybrid", "llm_prompt": "Is this an article?", "llm_backend": "decisions"}, True),
+    ({"type": "heuristic", "llm_prompt": "Is this an article?", "llm_backend": "decisions"}, False),
+    ({"type": "hybrid", "llm_backend": "decisions"}, False),
+    ({"type": "hybrid", "llm_prompt": "Is this an article?", "llm_backend": "decision"}, False),
+    ({"type": "hybrid", "llm_prompt": "Is this an article?", "llm_backend": "decisions",
+      "decisions_prompt": ""}, False),
+])
+def test_workflow_decisions_backend_requires_model_validation(validation, valid):
+    data = document(steps=[{"step": 1, "tool": "get_time", "validation": validation}])
+    assert bool(validate_workflow_document(data)["errors"]) is not valid
+
+
 def test_env_key_allowlist_never_resolves_or_echoes_secret(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "secret-that-must-never-be-resolved")
     data = document(variables={"summary": {"from": "env", "key": "OPENAI_API_KEY"}})

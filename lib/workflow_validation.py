@@ -341,6 +341,20 @@ def validate_workflow_document(workflow: Any, *, builder: bool = False, workflow
             for key in ("params", "extract", "retry", "validation", "llm_output_validation", "set_variables_on_success", "set_variables_on_skip"):
                 if key in step and not isinstance(step[key], dict):
                     errors.append({"path": f"steps[{index}].{key}", "message": f"{key} must be an object"})
+            validation = step.get("validation")
+            if isinstance(validation, dict) and "llm_backend" in validation:
+                path = f"steps[{index}].validation.llm_backend"
+                prompt = validation.get("llm_prompt")
+                criteria = validation.get("decisions_prompt", prompt)
+                if validation["llm_backend"] != "decisions":
+                    errors.append({"path": path, "message": 'llm_backend must be "decisions" when supplied'})
+                elif validation.get("type") not in ("llm", "hybrid") or not isinstance(prompt, str) or not prompt.strip():
+                    errors.append({"path": path, "message": 'Decisions validation requires type "llm" or "hybrid" and a nonempty llm_prompt'})
+                elif not isinstance(criteria, str) or not criteria.strip():
+                    errors.append({
+                        "path": f"steps[{index}].validation.decisions_prompt",
+                        "message": "decisions_prompt must be a nonempty string when supplied",
+                    })
             source = step.get("for_each")
             if isinstance(source, str) and not _FULL_EXPRESSION.fullmatch(source.strip()):
                 # A non-expression string would be iterated character by character.

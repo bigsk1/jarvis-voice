@@ -120,6 +120,21 @@ duration, and token counts when supplied. Request text and answers stay out of
 that log. A provider error during speaker selection also produces a short
 diagnostic when Jarvis uses the default speaker.
 
+## Crypto report article screening
+
+The crypto market report uses Decisions to check whether an article excerpt
+contains substantive reporting for its topic. Tavily and Crawl4AI excerpts
+pass the workflow's length and access-page checks first. Both validators use
+a 2,000-character preview. The predicate's criteria explicitly cover price
+statistics written as prose and rule proposals that have yet to take effect.
+Scores of at least 0.80 accept an excerpt, and scores of at most 0.20 reject it.
+Uncertain scores, provider errors, and modes with Decisions disabled use the
+existing chat validator.
+
+The recipe opts in with `validation.llm_backend: "decisions"` and supplies
+predicate criteria as `validation.decisions_prompt`. The chat fallback uses
+the recipe's original `validation.llm_prompt`. See [workflow validation](../data/workflows/README.md#steps-minimal-expectations).
+
 ## Scheduled voice delivery
 
 When a request comes from native wake word or a registered Echo, deferred
