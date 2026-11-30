@@ -32,8 +32,8 @@ MIC = {"rate": 16000, "width": 2, "channels": 1}
 def chat(monkeypatch):
     turns = []
 
-    def ask(query, mode, *, origin):
-        turns.append((query, mode))
+    def ask(query, mode, *, origin, history):
+        turns.append((query, mode, history))
         return satellite_bridge.TurnReply("A spoken reply")
 
     monkeypatch.setattr(satellite_bridge, "ask_jarvis", ask)
@@ -41,23 +41,50 @@ def chat(monkeypatch):
         yield client, turns
 
 
-def test_chat_turn_sends_only_the_latest_request_in_the_service_mode(chat):
+def test_chat_turn_passes_complete_text_exchanges_in_the_service_mode(chat):
     client, turns = chat
     result = client.post(CHAT, headers=HEADERS, json={
         "model": "jarvis",
         "tools": [{"type": "function", "function": {"name": "start_timer"}}],
         "messages": [
             {"role": "system", "content": "p" * 8000},
-            {"role": "user", "content": "Earlier question"},
+            {"role": "user", "content": "Find Amazon memory prices using SerpApi."},
             {"role": "assistant", "content": "a" * 8000, "tool_calls": [{"id": "call-1"}]},
             {"role": "tool", "content": "Device tool output"},
-            {"role": "user", "content": " Follow up "},
+            {"role": "assistant", "content": "Which memory type?"},
+            {"role": "user", "content": " DDR5 "},
         ],
     })
 
     assert result.status_code == 200
     assert result.json()["choices"][0]["message"] == {"role": "assistant", "content": "A spoken reply"}
-    assert turns == [("Follow up", "local")]
+    assert turns == [("DDR5", "local", [
+        {"role": "user", "content": "Find Amazon memory prices using SerpApi."},
+        {"role": "assistant", "content": "Which memory type?"},
+    ])]
+
+
+def test_chat_keeps_the_latest_four_exchanges_and_trims_long_text(chat):
+    client, turns = chat
+    older = [
+        {"role": role, "content": f"{role} {index}"}
+        for index in range(5) for role in ("user", "assistant")
+    ]
+    result = client.post(CHAT, headers=HEADERS, json={"messages": [
+        {"role": "assistant", "content": "Orphaned reply"},
+        *older,
+        {"role": "user", "content": "a" * 8000},
+        {"role": "assistant", "content": "b" * 8000 + "Which type?"},
+        {"role": "user", "content": ["Ignored non-text message"]},
+        {"role": "assistant", "content": "Incomplete exchange"},
+        {"role": "user", "content": "DDR5"},
+    ]})
+    assert result.status_code == 200
+    assert turns == [("DDR5", "local", [
+        *older[-6:],
+        {"role": "user", "content": "a" * 2048},
+        {"role": "assistant", "content": "b" * (2048 - len("Which type?")) + "Which type?"},
+    ])]
 
 
 def test_chat_still_limits_the_current_user_message(chat):
@@ -114,7 +141,7 @@ def test_chat_logs_only_request_metadata(chat, caplog):
 def test_chat_failure_keeps_exception_details_out_of_logs_and_response(chat, monkeypatch, caplog):
     client, _ = chat
 
-    def fail(query, mode, *, origin):
+    def fail(query, mode, *, origin, history):
         raise RuntimeError(query)
 
     monkeypatch.setattr(satellite_bridge, "ask_jarvis", fail)
@@ -153,10 +180,12 @@ def test_voice_turn_runs_the_wake_path_without_spoken_progress(monkeypatch):
 
     assert satellite_bridge.ask_jarvis("What time is it?", "cloud", origin="living_room") == satellite_bridge.TurnReply("It is noon.")
     assert launched["command"][1:] == [
-        str(PROJECT_ROOT / "orchestrator" / "orchestrator_v2.py"), "cloud", "What time is it?",
+        str(PROJECT_ROOT / "orchestrator" / "orchestrator_v2.py"),
         "--json", "--request-source", "voice", "--reply-before-cleanup", "--voice-origin", "living_room",
+        "cloud", "--", "What time is it?",
     ]
     assert launched["start_new_session"] is True
+    assert launched["stdin"] == subprocess.DEVNULL
     assert launched["env"]["JARVIS_OVERRIDE_JARVIS_RESPONSE_STYLE"] == "casual"
     assert launched["env"]["JARVIS_OVERRIDE_JARVIS_QA_WORD_LIMIT"] == "40"
     assert "JARVIS_OVERRIDE_JARVIS_MULTI_TURN_WORD_LIMIT" not in launched["env"]
@@ -165,7 +194,7 @@ def test_voice_turn_runs_the_wake_path_without_spoken_progress(monkeypatch):
 def test_satellite_voice_origin_comes_from_the_authenticated_peer(monkeypatch):
     calls = []
 
-    def ask(query, mode, *, origin):
+    def ask(query, mode, *, origin, history):
         calls.append(origin)
         return satellite_bridge.TurnReply("Ready.")
 
@@ -279,7 +308,7 @@ def test_yes_without_the_bridge_question_is_a_normal_jarvis_turn(chat):
         {"role": "user", "content": "Yes."},
     ]})
     assert result.status_code == 200
-    assert turns == [("Yes.", "local")]
+    assert turns == [("Yes.", "local", [])]
 
 
 def test_satellite_receives_cli_reply_while_child_finishes_cleanup(tmp_path, monkeypatch):
@@ -300,7 +329,14 @@ class Orchestrator:
     def __init__(self, mode):
         self.registry = self
 
-    def process(self, *args, **kwargs):
+    def process(self, request, *, conversation_history, original_query, request_source, **kwargs):
+        assert request == original_query == 'DDR5'
+        assert request_source == 'voice'
+        assert conversation_history == [
+            {'role': 'user', 'content': 'Find Amazon memory prices using SerpApi.'},
+            {'role': 'assistant', 'content': 'Which memory type?'},
+        ]
+        assert os.environ['JARVIS_OVERRIDE_AUTO_CONTEXT_ENABLED'] == 'false'
         return {'ok': True, 'speech': 'Ready now'}
 
     def cleanup(self):
@@ -328,9 +364,18 @@ raise SystemExit(main(sys.argv[3:], legacy=True, orchestrator_factory=Orchestrat
     monkeypatch.setattr(satellite_bridge.subprocess, "Popen", launch)
     monkeypatch.setattr(satellite_bridge, "CHAT_REPLY_SECONDS", 3)
     monkeypatch.setenv("FEEDBACK_RANDOM_ENABLED", "false")
+    monkeypatch.setenv("JARVIS_OVERRIDE_AUTO_CONTEXT_ENABLED", "false")
     try:
-        assert satellite_bridge.ask_jarvis("test turn", "local") == satellite_bridge.TurnReply("Ready now")
-        assert processes[0].poll() is None
+        with TestClient(satellite_bridge.create_app(CONFIG), client=("192.0.2.7", 50000)) as client:
+            response = client.post(CHAT, headers=HEADERS, json={"messages": [
+                {"role": "system", "content": "Device prompt"},
+                {"role": "user", "content": "Find Amazon memory prices using SerpApi."},
+                {"role": "assistant", "content": "Which memory type?"},
+                {"role": "user", "content": "DDR5"},
+            ]})
+            assert response.status_code == 200
+            assert response.json()["choices"][0]["message"]["content"] == "Ready now"
+            assert processes[0].poll() is None
     finally:
         release.touch()
         for child in processes:

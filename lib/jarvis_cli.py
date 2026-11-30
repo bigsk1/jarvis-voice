@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+MAX_VOICE_HISTORY_MESSAGES = 8
+MAX_VOICE_HISTORY_CHARS = 2048
 
 
 def parser(*, legacy: bool = False) -> argparse.ArgumentParser:
@@ -218,12 +220,14 @@ def main(argv=None, *, legacy=False, orchestrator_factory=None, load_config_fn=N
         except ValueError:
             cli.error('Invalid voice history')
         if (
-            not isinstance(history, list) or not 0 < len(history) <= 8 or len(history) % 2
+            not isinstance(history, list)
+            or not 0 < len(history) <= MAX_VOICE_HISTORY_MESSAGES
+            or len(history) % 2 != 0
             or any(
                 not isinstance(message, dict)
                 or message.get('role') != ('user' if i % 2 == 0 else 'assistant')
                 or not isinstance(message.get('content'), str)
-                or len(message['content']) > 2048
+                or len(message['content']) > MAX_VOICE_HISTORY_CHARS
                 for i, message in enumerate(history)
             )
         ):

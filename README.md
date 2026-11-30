@@ -363,6 +363,9 @@ See: [`docs/api/VOICES.md`](docs/api/VOICES.md)
 
 ### Voice & Wake Word
 - **Wake Detection**: "Hey Jarvis" using OpenWakeWord
+- A [voice satellite](docs/VOICE_SATELLITE.md) turns a supported Echo Show running TECHO5 into a Jarvis microphone and speaker in another room.
+  - Say "Hey Jarvis" to use the host's configured speech providers and tools. The Echo plays replies and supports follow-up questions.
+  - The Echo connects directly to Jarvis over your LAN in cloud or local mode. With scheduled voice delivery configured, it can also play reminders and scheduled results.
 - **Fine-tuned Audio**: Optimized for noisy environments + far-field mic
 - **Smart Response Formatting**: Auto-condenses verbose outputs for voice
 - **Status Updates**: Real-time voice progress during long tasks

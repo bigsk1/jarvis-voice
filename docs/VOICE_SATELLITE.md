@@ -161,8 +161,11 @@ unspoken and keeps the next occurrence scheduled.
 - The wake listener on the host and the Echo do not coordinate. If both hear
   "Hey Jarvis" in the same room, both answer and a command runs twice. Keep them
   in different rooms.
-- Follow-ups use Jarvis's own recent-conversation context, shared with the wake
-  listener, not the Echo's conversation memory.
+- TECHO5 can reopen the mic after a question. It sends its recent conversation
+  with each request made within five minutes of the last exchange, including
+  requests started with the wake word. Jarvis uses up to four complete user
+  and assistant exchanges from that Echo as plain text. This works with
+  `AUTO_CONTEXT_ENABLED=false`.
 
 ## Troubleshooting
 

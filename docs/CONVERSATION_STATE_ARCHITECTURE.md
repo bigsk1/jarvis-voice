@@ -10,7 +10,7 @@ These mechanisms have different lifetimes. A saved chat is not the same as the m
 | --- | --- | --- |
 | Active request | Tool results, execution trace, duplicate-call guards, usage, and continuation handles | One `Orchestrator.process()` request, including its internal retries |
 | Saved Web conversation | User and assistant messages, attachments, and structured result data | Stored by Jarvis; a bounded recent portion is selected for each follow-up |
-| DB auto-context | Recent question/answer exchanges, tool names, and outcome metadata | Selected from the active mode's conversation log when enabled and no nonempty history is supplied |
+| DB auto-context | Recent question/answer exchanges, tool names, and outcome metadata | Available outside Web chat when enabled and supplied history is empty or absent |
 | Persistent memory | Saved facts, resolved preferences, and relevant retrieved memories | Stored in the mode's memory database; selected independently of the recent-message window |
 | Provider-native continuation | A provider response reference and the next structured tool result | An optional transport for later model calls in the same active request |
 
@@ -72,6 +72,8 @@ See [Web UI conversation context](JARVIS_WEB_UI.md) and [Stash](STASH_SYSTEM.md)
 
 A voice wake cycle normally starts a new question process. Continuity between those cycles comes from saved context and memory, rather than keeping the previous tool loop alive.
 
+The native listener supplies the exchange history within a reopened-mic chain. An Echo can also supply its own recent exchanges across separate wakes within TECHO5's five-minute window. See [Voice satellite](VOICE_SATELLITE.md) for the Echo's history limits.
+
 DB auto-context is useful for brief follow-ups such as “What about tomorrow?” after a weather question. It reads recent exchanges from the active mode's `conversations` table, filters them by age, and adds the qualifying questions, responses, tool names, and outcome metadata to the current request.
 
 To enable it, set positive count and age limits in the selected `config/cloud.env` or `config/local.env`:
@@ -97,10 +99,10 @@ If all three settings are absent, the implementation falls back to enabled with 
 For the normal routing path, the orchestrator chooses one recent-history source:
 
 1. A **nonempty** supplied `conversation_history` takes precedence.
-2. Otherwise, enabled DB auto-context is attempted.
+2. Otherwise, requests outside Web chat attempt DB auto-context when enabled.
 3. Otherwise, the request proceeds without recent conversation history.
 
-A Web follow-up with supplied history therefore uses its own thread's selected messages. An empty or new Web thread can still fall back to DB auto-context if it is enabled. The fallback is not restricted to CLI or voice, and its recent rows are not filtered to that Web conversation ID.
+Web chat uses the selected thread's history. A new or empty thread starts with no prior conversation messages, even when DB auto-context is enabled for the mode. Outside Web chat, DB auto-context reads recent exchanges from the mode's shared conversation log.
 
 When no recent row qualifies, auto-context leaves the current request unchanged. It is a bounded history lookup, not a summary of the user's entire conversation archive.
 

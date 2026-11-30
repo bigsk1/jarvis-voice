@@ -859,6 +859,7 @@ Web conversations use a **completely separate** context system from CLI/TUI:
 # Last 20 messages from web conversation JSON file
 result = orchestrator.process(
     message,
+    request_source="web",
     conversation_history=history,  # Web's own history from JSON
     excluded_tools=blocked_tools   # Web-blocked tools
 )
@@ -868,10 +869,11 @@ result = orchestrator.process(
 
 | Setting | Used By | Config |
 |---------|---------|--------|
-| `AUTO_CONTEXT_WINDOW` / `AUTO_CONTEXT_MINUTES` | CLI/TUI only | `config/cloud.env` |
+| `AUTO_CONTEXT_ENABLED` / `AUTO_CONTEXT_WINDOW` / `AUTO_CONTEXT_MINUTES` | Requests outside Web chat that use recent mode history | Mode-specific env file |
 | `conversation.history_limit` | Web UI only | `jarvis-web/config/web_config.json` |
 
-The orchestrator checks: if `conversation_history` is passed (web UI always passes it), use that. Otherwise fall back to `AUTO_CONTEXT_*` settings (CLI/TUI).
+Web chat uses the selected thread's history. The first turn starts with empty thread history even
+when `AUTO_CONTEXT_ENABLED=true` for other requests in that mode.
 
 **What's included in web context (per message):**
 - `role`: user or assistant

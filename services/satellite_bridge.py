@@ -25,6 +25,7 @@ import threading
 import time
 import wave
 from concurrent.futures import Future
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
@@ -44,6 +45,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "lib"))
 
 from config_loader import get_bool, get_config_value, get_int, load_config  # noqa: E402
+from jarvis_cli import MAX_VOICE_HISTORY_CHARS, MAX_VOICE_HISTORY_MESSAGES  # noqa: E402
 from speech_output import SPEECH_RATE, synthesize_pcm  # noqa: E402
 from voice_delivery import speaker_for_echo  # noqa: E402
 
@@ -207,7 +209,10 @@ def _read_turn_reply(process: subprocess.Popen[bytes], deadline: float, output: 
                 return bytes(output)
 
 
-def ask_jarvis(query: str, mode: str, *, origin: str | None = None) -> TurnReply:
+def ask_jarvis(
+    query: str, mode: str, *, origin: str | None = None,
+    history: list[dict[str, str]] | None = None,
+) -> TurnReply:
     """Run one voice turn and return the speech Jarvis prepared for it.
 
     Spoken progress stays off: it would play on this host's speaker, not the
@@ -216,15 +221,24 @@ def ask_jarvis(query: str, mode: str, *, origin: str | None = None) -> TurnReply
     """
     deadline = time.monotonic() + CHAT_REPLY_SECONDS
     voice_options = ["--voice-origin", origin] if origin is not None else []
-    process = subprocess.Popen(
-        [sys.executable, str(PROJECT_ROOT / "orchestrator" / "orchestrator_v2.py"), mode, query,
-         "--json", "--request-source", "voice", "--reply-before-cleanup", *voice_options],
-        env=_wake_turn_environment(),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    with ExitStack() as inputs:
+        stdin = subprocess.DEVNULL
+        if history:
+            history_input = inputs.enter_context(tempfile.TemporaryFile())
+            history_input.write(json.dumps(history, ensure_ascii=False).encode("utf-8"))
+            history_input.seek(0)
+            stdin = history_input.fileno()
+            voice_options.append("--voice-history-stdin")
+        process = subprocess.Popen(
+            [sys.executable, str(PROJECT_ROOT / "orchestrator" / "orchestrator_v2.py"),
+             "--json", "--request-source", "voice", "--reply-before-cleanup", *voice_options,
+             mode, "--", query],
+            env=_wake_turn_environment(),
+            stdin=stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
     output = bytearray()
     try:
         reply = _parse_turn_reply(_read_turn_reply(process, deadline, output))
@@ -294,6 +308,26 @@ class ChatRequest(BaseModel):
     stream: bool = False
 
 
+def _voice_history(messages: list[object]) -> list[dict[str, str]]:
+    """Keep complete text exchanges and leave device instructions and tool data out."""
+    history: list[dict[str, str]] = []
+    user_text = ""
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role, content = message.get("role"), message.get("content")
+        if role == "user":
+            user_text = content.strip() if isinstance(content, str) else ""
+        elif role == "assistant" and user_text and not message.get("tool_calls"):
+            if isinstance(content, str) and content.strip():
+                history.extend((
+                    {"role": "user", "content": user_text[:MAX_VOICE_HISTORY_CHARS]},
+                    {"role": "assistant", "content": content.strip()[-MAX_VOICE_HISTORY_CHARS:]},
+                ))
+                user_text = ""
+    return history[-MAX_VOICE_HISTORY_MESSAGES:]
+
+
 def create_app(config: SatelliteConfig) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     delayed_turns: dict[str, tuple[float, Future[TurnReply]]] = {}
@@ -342,13 +376,10 @@ def create_app(config: SatelliteConfig) -> FastAPI:
             payload.extend(chunk)
         try:
             body = ChatRequest.model_validate_json(payload)
-            # The device resends its prompt and history, which Jarvis does not use.
             current = ChatMessage.model_validate(body.messages[-1])
         except ValidationError:
             raise HTTPException(400, "Invalid satellite chat request") from None
 
-        # The satellite's own prompt, tools, and history are left out: Jarvis
-        # answers with its own tools and recent-conversation context.
         query = (current.content or "").strip()
         if body.stream or current.role != "user" or not query:
             raise HTTPException(400, "Expected a non-streaming request ending in user text")
@@ -372,7 +403,10 @@ def create_app(config: SatelliteConfig) -> FastAPI:
             else:
                 reply = TurnReply(PENDING_REPLY, "pending")
         else:
-            reply = await run_in_threadpool(ask_jarvis, query, config.mode, origin=speaker_for_echo(peer))
+            reply = await run_in_threadpool(
+                ask_jarvis, query, config.mode,
+                origin=speaker_for_echo(peer), history=_voice_history(body.messages[:-1]),
+            )
             delayed = delayed_turns.get(peer)
             if reply.pending is not None and (delayed is None or started >= delayed[0]):
                 delayed_turns[peer] = started, reply.pending

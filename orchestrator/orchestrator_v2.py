@@ -1497,7 +1497,8 @@ Mode: {self.mode}
             error_context: Previous error information (for retry)
             conversation_history: Optional list of previous messages for context
                                   [{role: 'user'|'assistant', content: str}, ...]
-                                  If provided, used instead of auto_context from memory_db.
+                                  Nonempty history takes precedence over auto-context.
+                                  Web requests always use their own thread context.
             excluded_tools: Optional list of tool names to exclude from this request.
             tool_overrides: Optional dict of {tool_name: {param: value}} to force-override
                            LLM-chosen arguments before tool execution. Used by web UI to
@@ -1581,11 +1582,10 @@ Mode: {self.mode}
         self._previous_experience_id_for_correction = None
         if conversation_history:
             self._previous_experience_id_for_correction = self._previous_experience_id_from_history(conversation_history)
-            # Use provided conversation history (from web app)
             enhanced_transcript = self._format_conversation_context(transcript, conversation_history)
             auto_context_source = "provided_history"
-        elif self.auto_context_enabled:
-            # Fall back to memory_db auto_context (terminal/TUI mode)
+        elif self.auto_context_enabled and request_source != 'web':
+            # A new Web thread's empty history is intentional.
             enhanced_transcript = self._build_conversation_context(transcript)
             auto_context_source = "auto_context"
             self._previous_experience_id_for_correction = (

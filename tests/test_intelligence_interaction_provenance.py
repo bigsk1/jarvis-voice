@@ -53,6 +53,36 @@ def make_orchestrator(routes=None, results=None):
     return orch
 
 
+@pytest.mark.parametrize(
+    ("source", "history", "expected_source", "expected_context"),
+    [
+        ("web", [], "none", ""),
+        ("web", None, "none", ""),
+        ("web", [{"role": "user", "content": "THREAD_HISTORY"}], "provided_history", "THREAD_HISTORY"),
+        ("cli", None, "auto_context", "MODE_HISTORY"),
+        ("voice", None, "auto_context", "MODE_HISTORY"),
+        ("api", [], "auto_context", "MODE_HISTORY"),
+    ],
+)
+def test_web_history_is_isolated_when_mode_auto_context_is_enabled(
+    source, history, expected_source, expected_context,
+):
+    orch = make_orchestrator()
+    orch.learning_enabled = False
+    orch.auto_context_enabled = True
+    orch._build_conversation_context = Mock(side_effect=lambda query: f"MODE_HISTORY\n\n{query}")
+    orch._resolve_previous_experience_id_for_auto_context = Mock(return_value=None)
+
+    result = orch.process("What should I do?", request_source=source, conversation_history=history)
+
+    assert result["ok"]
+    assert result["routing_provenance"]["auto_context"]["source"] == expected_source
+    routed = orch.router.route.call_args.args[0]
+    assert ("MODE_HISTORY" in routed) is (expected_context == "MODE_HISTORY")
+    assert ("THREAD_HISTORY" in routed) is (expected_context == "THREAD_HISTORY")
+    assert orch._build_conversation_context.called is (expected_source == "auto_context")
+
+
 @pytest.mark.parametrize("catalog_fails", [False, True])
 def test_unknown_tool_catalog_preserves_hints_while_known_empty_catalog_filters_them(catalog_fails):
     orch = make_orchestrator()
