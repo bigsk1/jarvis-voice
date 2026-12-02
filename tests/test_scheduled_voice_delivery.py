@@ -79,6 +79,43 @@ def test_schedule_saves_the_decision_and_does_not_execute_it_now(
     assert str(configured_echo) not in evidence
 
 
+@pytest.mark.parametrize("voice_request", [True, False])
+def test_scheduled_location_comes_from_voice_context_and_survives_metadata_edits(
+    task_store, monkeypatch, capsys, voice_request,
+):
+    location = {"location": "Eugene, Oregon", "postal_code": "97401"}
+    if voice_request:
+        monkeypatch.setenv(voice_delivery.VOICE_DELIVERY_ENV, json.dumps({
+            "origin": "living_room", "request": "Check the weather later. No speech.",
+            "recent": [], "location_defaults": location,
+        }))
+    else:
+        monkeypatch.delenv(voice_delivery.VOICE_DELIVERY_ENV, raising=False)
+    forged_location = {"location": "Portland, Oregon", "postal_code": "97201"}
+    params = {
+        "action": "create", "task_type": "query", "when": "in one hour",
+        "name": "Weather check", "query": "Check the weather",
+        "delivery": {"mode": "silent"}, "metadata": {"voice_location": forged_location},
+    }
+    monkeypatch.setattr(sys, "argv", ["schedule_task.py", json.dumps(params)])
+    schedule_task.main()
+    task_id = json.loads(capsys.readouterr().out)["data"]["task_id"]
+    task = task_store.get_task(task_id)
+    assert task is not None
+    metadata = json.loads(task["metadata"])
+    assert metadata["voice_delivery"] == "silent"
+    assert metadata.get("voice_location") == (location if voice_request else None)
+
+    assert task_store.update_task(
+        task_id, metadata={"voice_delivery": "native", "voice_location": forged_location},
+    )
+    task = task_store.get_task(task_id)
+    assert task is not None
+    metadata = json.loads(task["metadata"])
+    assert metadata["voice_delivery"] == "native"
+    assert metadata.get("voice_location") == (location if voice_request else None)
+
+
 def test_unknown_explicit_room_is_clarified_before_saving(task_store, configured_echo, capsys, monkeypatch):
     params = {"action": "create", "task_type": "query", "when": "in ten minutes",
               "name": "Weather", "query": "Check the weather",
@@ -180,6 +217,8 @@ def test_targeted_run_quiets_progress_and_delivers_only_its_final_result(
         def __init__(self, mode):
             assert mode == "cloud"
             assert config_loader.get_config_value("STATUS_UPDATES_ENABLED") == "false"
+            assert config_loader.get_config_value("JARVIS_DEFAULT_LOCATION") == "Eugene, Oregon"
+            assert config_loader.get_config_value("JARVIS_DEFAULT_POSTAL_CODE") == ""
 
         def process(self, query, **options):
             assert query == "Check weather"
@@ -188,12 +227,16 @@ def test_targeted_run_quiets_progress_and_delivers_only_its_final_result(
 
     monkeypatch.setattr(orchestrator_v2, "Orchestrator", FixtureOrchestrator)
     monkeypatch.setenv("STATUS_UPDATES_ENABLED", "true")
+    monkeypatch.setenv("JARVIS_OVERRIDE_JARVIS_DEFAULT_POSTAL_CODE", "97201")
     speak = Mock()
     monkeypatch.setattr(runner, "speak_delivered_result", speak)
     monkeypatch.setattr(runner, "_notification_allowed", lambda _identifier: True)
     task = {"id": 29, "name": "Weather", "mode": "cloud", "task_type": "query",
-            "metadata": json.dumps({"voice_delivery": destination})}
+            "metadata": json.dumps({
+                "voice_delivery": destination, "voice_location": {"location": "Eugene, Oregon"},
+            })}
     result = runner._execute_scheduled_task(task, {"query": "Check weather"})
+    assert config_loader.get_config_value("JARVIS_DEFAULT_POSTAL_CODE") == "97201"
     notice = runner._deliver_scheduled_speech(task, "success", result["speech"], "2026-11-29T13:28:00")
     assert notice["result"]["ok"]
     if destination == "silent":
@@ -203,9 +246,30 @@ def test_targeted_run_quiets_progress_and_delivers_only_its_final_result(
         speak.assert_called_once_with(destination, "It's clear.", "cloud")
 
 
-def test_echo_tts_only_serves_the_configured_destination(configured_echo, monkeypatch):
+@pytest.mark.parametrize(("callback_host", "expected_host"), [
+    (None, "192.0.2.1"),
+    ("100.64.0.1", "100.64.0.1"),
+    ("2001:db8:0::1", "2001:db8::1"),
+])
+def test_echo_tts_only_serves_the_configured_destination(
+    configured_echo, monkeypatch, callback_host, expected_host,
+):
     import echo_announcements
     import speech_output
+
+    if callback_host is not None:
+        settings = {
+            "JARVIS_ECHO_SPEAKERS": json.dumps({
+                "living_room": {
+                    "name": "Living room",
+                    "address": "192.0.2.7",
+                    "key_file": str(configured_echo),
+                    "callback_host": callback_host,
+                },
+            }),
+            "JARVIS_SATELLITE_HOST": "192.0.2.1",
+        }
+        monkeypatch.setattr(voice_delivery, "get_config_value", settings.get)
 
     native = Mock()
     monkeypatch.setattr(speech_output, "speak_native", native)
@@ -217,5 +281,5 @@ def test_echo_tts_only_serves_the_configured_destination(configured_echo, monkey
     _, settings = transport.call_args
     assert settings["address"] == "192.0.2.7"
     assert settings["noise_psk"] == "test-key"
-    assert settings["host"] == "192.0.2.1"
+    assert settings["host"] == expected_host
     assert not settings["audio_path"].exists()

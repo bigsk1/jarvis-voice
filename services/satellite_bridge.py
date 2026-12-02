@@ -25,13 +25,13 @@ import threading
 import time
 import wave
 from concurrent.futures import Future
-from contextlib import ExitStack
+from contextlib import AsyncExitStack, ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from secrets import compare_digest
-from socket import socket
+from socket import AF_INET, AF_INET6, create_server, socket
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
@@ -87,6 +87,7 @@ class SatelliteConfig:
     chat_port: int = 8879
     speech_port: int = 10300
     allowed_ips: frozenset[str] = frozenset()
+    extra_hosts: tuple[str, ...] = ()
 
     def allows(self, peer: str | None) -> bool:
         """Accept this host and the listed satellites; refuse every other peer."""
@@ -109,13 +110,25 @@ def load_satellite_config(mode: str) -> SatelliteConfig:
     for item in (get_config_value("JARVIS_SATELLITE_ALLOWED_IPS", "") or "").split(","):
         if item.strip():
             allowed.add(str(ipaddress.ip_address(item.strip())))
+    host = (get_config_value("JARVIS_SATELLITE_HOST", "") or "127.0.0.1").strip()
+    extra_hosts = tuple(dict.fromkeys(
+        str(ipaddress.ip_address(item.strip()))
+        for item in (get_config_value("JARVIS_SATELLITE_EXTRA_HOSTS", "") or "").split(",")
+        if item.strip()
+    ))
+    if extra_hosts:
+        host = str(ipaddress.ip_address(host))
+        if any(ipaddress.ip_address(address).is_unspecified for address in (host, *extra_hosts)):
+            raise ValueError("Satellite listeners must use explicit IP addresses with extra hosts")
+        extra_hosts = tuple(address for address in extra_hosts if address != host)
     return SatelliteConfig(
         mode=mode,
         key=key,
-        host=(get_config_value("JARVIS_SATELLITE_HOST", "") or "127.0.0.1").strip(),
+        host=host,
         chat_port=get_int("JARVIS_SATELLITE_CHAT_PORT", 8879),
         speech_port=get_int("JARVIS_SATELLITE_SPEECH_PORT", 10300),
         allowed_ips=frozenset(allowed),
+        extra_hosts=extra_hosts,
     )
 
 
@@ -600,22 +613,46 @@ class _ChatServer(uvicorn.Server):
             print(self.ready_message, flush=True)
 
 
+def _bind_chat_socket(host: str, port: int) -> socket:
+    return create_server((host, port), family=AF_INET6 if ":" in host else AF_INET)
+
+
 async def serve(config: SatelliteConfig) -> None:
-    speech_server = await asyncio.start_server(
-        lambda reader, writer: handle_speech_client(reader, writer, config),
-        config.host,
-        config.speech_port,
-        limit=MAX_EVENT_HEADER_BYTES,
-    )
-    chat_server = _ChatServer(
-        uvicorn.Config(create_app(config), host=config.host, port=config.chat_port, log_level="warning",
-                       access_log=False, proxy_headers=False),
-        f"🛰️  Satellite ready ({config.mode}): speech {config.host}:{config.speech_port}, "
-        f"chat http://{config.host}:{config.chat_port}/v1, "
-        f"{len(config.allowed_ips)} allowed satellite address(es)",
-    )
-    async with speech_server:
-        await chat_server.serve()
+    async def start_speech(host: str) -> asyncio.Server:
+        return await asyncio.start_server(
+            lambda reader, writer: handle_speech_client(reader, writer, config),
+            host, config.speech_port, limit=MAX_EVENT_HEADER_BYTES,
+        )
+
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(await start_speech(config.host))
+        hosts = [config.host]
+        chat_sockets = []
+        for host in config.extra_hosts:
+            with ExitStack() as pending:
+                try:
+                    chat_socket = pending.enter_context(_bind_chat_socket(host, config.chat_port))
+                    speech_server = await start_speech(host)
+                except OSError as error:
+                    print(f"[satellite] Skipping extra listener {host}: {error}", file=sys.stderr)
+                    continue
+                await stack.enter_async_context(speech_server)
+                stack.enter_context(pending.pop_all())
+                chat_sockets.append(chat_socket)
+                hosts.append(host)
+        if chat_sockets:
+            chat_sockets.insert(0, stack.enter_context(_bind_chat_socket(config.host, config.chat_port)))
+
+        url_hosts = [f"[{host}]" if ":" in host else host for host in hosts]
+        speech = ", ".join(f"{host}:{config.speech_port}" for host in url_hosts)
+        chat = ", ".join(f"http://{host}:{config.chat_port}/v1" for host in url_hosts)
+        chat_server = _ChatServer(
+            uvicorn.Config(create_app(config), host=config.host, port=config.chat_port, log_level="warning",
+                           access_log=False, proxy_headers=False),
+            f"🛰️  Satellite ready ({config.mode}): speech {speech}, chat {chat}, "
+            f"{len(config.allowed_ips)} allowed satellite address(es)",
+        )
+        await chat_server.serve(sockets=chat_sockets or None)
 
 
 def main() -> None:

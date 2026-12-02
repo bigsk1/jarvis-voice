@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'lib'))
 from voice_delivery import (
     VoiceDeliveryError,
     describe_voice_delivery,
+    requested_voice_location,
     resolve_voice_delivery,
     stored_voice_delivery,
 )
@@ -70,6 +71,7 @@ def main():
                 max_retries=args.get('max_retries', 1),
                 timeout_seconds=args.get('timeout_seconds', 300),
                 metadata=_delivery_metadata(args.get('metadata'), destination),
+                voice_location=requested_voice_location(),
             )
             task = manager.get_task(task_id)
             speech = f"Scheduled task created: {task['name']}. Next run {task.get('next_run_at')}."

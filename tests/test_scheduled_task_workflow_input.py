@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from config_loader import get_config_value
 
 from api.managers import scheduled_task_manager as scheduled_task_manager_module
 from api.managers.scheduled_task_manager import ScheduledTaskManager
@@ -170,6 +171,8 @@ def test_runner_prefixes_workflow_input_with_trigger(monkeypatch, destination):
         def execute(self, workflow, transcript):
             observed["workflow_id"] = workflow["id"]
             observed["transcript"] = transcript
+            observed["location"] = get_config_value("JARVIS_DEFAULT_LOCATION")
+            observed["postal_code"] = get_config_value("JARVIS_DEFAULT_POSTAL_CODE")
             return {"ok": True, "speech": reply}
 
     shared_registry = SimpleNamespace(list_tools=lambda: ["get_time"])
@@ -187,7 +190,10 @@ def test_runner_prefixes_workflow_input_with_trigger(monkeypatch, destination):
     payload = {"query": "https://example.com/product"}
     task = {"id": 17, "name": "Deep dive", "mode": "cloud", "task_type": "workflow",
             "task_target": "deep_dive", "task_payload": json.dumps(payload),
-            "metadata": {"voice_delivery": destination}}
+            "metadata": {
+                "voice_delivery": destination,
+                "voice_location": {"location": "Eugene, Oregon", "postal_code": "97401"},
+            }}
     result = scheduled_task_runner._execute_scheduled_task(task, payload)
 
     assert result["ok"] is True
@@ -196,6 +202,8 @@ def test_runner_prefixes_workflow_input_with_trigger(monkeypatch, destination):
     assert observed == {
         "workflow_id": "deep_dive",
         "transcript": "/deep_dive https://example.com/product",
+        "location": "Eugene, Oregon",
+        "postal_code": "97401",
     }
 
     condenser = Mock(return_value=("The report has new links.", False))

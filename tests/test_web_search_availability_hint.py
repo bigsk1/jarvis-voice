@@ -179,6 +179,22 @@ def test_voice_context_preserves_inherited_system_prompt():
     assert call["system_prompt"] is None
 
 
+def test_registered_echo_label_is_only_added_to_voice_system_prompts(monkeypatch):
+    from voice_delivery import Speaker, voice_delivery_context
+
+    monkeypatch.setattr('voice_delivery._speakers', lambda: {
+        'echo_away': Speaker('echo_away', 'Echo Away', '192.0.2.7', location='Away City'),
+    })
+    query = 'What is the weather nearby?'
+    with voice_delivery_context('echo_away', query):
+        voice = _request_policy_call(query, request_source='voice')
+        web = _request_policy_call(query, request_source='web')
+    assert 'registered Echo speaker "Echo Away"' in voice['system_prompt']
+    assert '"here" and "nearby" use this speaker' in voice['system_prompt']
+    assert 'Echo Away' not in web['system_prompt']
+    assert voice['messages'] == web['messages'] == [{'role': 'user', 'content': query}]
+
+
 @pytest.mark.parametrize("version", ["v1", "v2", "v3", "v4"])
 @pytest.mark.parametrize("names,disabled,excluded,email,flight", [
     ((), (), (), False, False),

@@ -268,7 +268,7 @@ def main(argv=None, *, legacy=False, orchestrator_factory=None, load_config_fn=N
                 sys.path.insert(0, str(ROOT))
                 sys.path.insert(0, str(ROOT / 'lib'))
                 sys.path.insert(0, str(ROOT / 'orchestrator'))
-                from config_loader import get_config_value, get_float, load_config
+                from config_loader import config_scope, get_config_value, get_float, load_config
 
                 from lib.background_tasks.admission import reject_background_result
                 if load_config_fn is None and not (ROOT / 'config' / (args.mode + '.env')).is_file():
@@ -279,10 +279,6 @@ def main(argv=None, *, legacy=False, orchestrator_factory=None, load_config_fn=N
                     orchestrator_factory = Orchestrator
                 excluded = os.environ.get('JARVIS_SELF_PLAY_EXCLUDED_TOOLS') or os.environ.get('JARVIS_EXCLUDED_TOOLS', '')
                 exclusions = sorted(set(args.exclude_tool) | {name.strip() for name in excluded.split(',') if name.strip()})
-                orch = orchestrator_factory(args.mode)
-                progress_setter = getattr(orch, 'set_progress_callback', None)
-                if args.verbose and callable(progress_setter):
-                    progress_setter(_show_progress)
                 options: dict[str, Any] = {
                     'excluded_tools': exclusions,
                     'original_query': original_query,
@@ -292,12 +288,19 @@ def main(argv=None, *, legacy=False, orchestrator_factory=None, load_config_fn=N
                     options['conversation_history'] = history
                 if args.no_tools:
                     options['tool_policy'] = 'none'
-                context = contextlib.nullcontext()
-                if args.voice_origin:
-                    from voice_delivery import voice_delivery_context
+                with contextlib.ExitStack() as context:
+                    if args.voice_origin:
+                        from voice_delivery import voice_delivery_context
 
-                    context = voice_delivery_context(args.voice_origin, original_query, history or ())
-                with context:
+                        overrides = context.enter_context(
+                            voice_delivery_context(args.voice_origin, original_query, history or ())
+                        )
+                        if overrides:
+                            context.enter_context(config_scope(args.mode, overrides=overrides))
+                    orch = orchestrator_factory(args.mode)
+                    progress_setter = getattr(orch, 'set_progress_callback', None)
+                    if args.verbose and callable(progress_setter):
+                        progress_setter(_show_progress)
                     result = reject_background_result(orch.process(transcript, **options))
                 code = 0 if result.get('ok') else 1
                 collect = args.feedback

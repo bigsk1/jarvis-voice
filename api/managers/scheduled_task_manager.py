@@ -135,7 +135,8 @@ class ScheduledTaskManager:
                     workflow_id: str | None = None, when: str, timezone_name: str | None = None,
                     mode: str | None = None, enabled: bool = True, allow_overlap: bool = False,
                     max_retries: int = 1, timeout_seconds: int = 300,
-                    metadata: dict[str, Any] | None = None) -> int:
+                    metadata: dict[str, Any] | None = None,
+                    voice_location: dict[str, str] | None = None) -> int:
         mode = mode or self.mode
         if mode != self.mode:
             raise ValueError(
@@ -156,6 +157,12 @@ class ScheduledTaskManager:
             payload["query"] = query
         payload["when_original"] = when
         payload["schedule_summary"] = schedule["summary"]
+
+        stored_metadata = dict(metadata or {})
+        # Voice location can only come from the trusted voice request context.
+        stored_metadata.pop('voice_location', None)
+        if voice_location is not None:
+            stored_metadata['voice_location'] = voice_location
 
         conn = sqlite3.connect(self.db.db_path)
         cursor = conn.cursor()
@@ -181,7 +188,7 @@ class ScheduledTaskManager:
             max_retries,
             timeout_seconds,
             schedule["next_run_at"],
-            json.dumps(metadata or {}),
+            json.dumps(stored_metadata),
             now,
             now,
         ))
@@ -281,7 +288,12 @@ class ScheduledTaskManager:
                 task_payload['workflow_id'] = resolved_workflow_id
 
         if updates.get('metadata') is not None:
-            fields['metadata'] = json.dumps(updates['metadata'])
+            metadata = dict(updates['metadata'])
+            metadata.pop('voice_location', None)
+            saved_metadata = json.loads(existing['metadata'] or "{}")
+            if isinstance(saved_metadata, dict) and 'voice_location' in saved_metadata:
+                metadata['voice_location'] = saved_metadata['voice_location']
+            fields['metadata'] = json.dumps(metadata)
 
         # Forms resend the schedule during notification edits; keep its existing slot.
         if schedule_changed:

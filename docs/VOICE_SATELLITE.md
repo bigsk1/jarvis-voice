@@ -109,6 +109,23 @@ Voice assistant**:
 Set the wake word to **Hey Jarvis** on the device (swipe down, **Sound**,
 **Wake word**).
 
+## Connect a remote Echo over Tailscale
+
+Join Jarvis and the Echo to the same tailnet using [TECHO5's Tailscale setup](https://github.com/HuskerMinion/techo5/blob/main/docs/tailscale.md).
+Use the Jarvis host's Tailscale address in the Echo's chat, speech-to-text, and
+text-to-speech fields. Keep `JARVIS_SATELLITE_HOST` on the host's LAN address and
+set `JARVIS_SATELLITE_EXTRA_HOSTS` to the host's Tailscale address. Both settings
+use explicit IP addresses when extra listeners are configured. Extra hosts take
+a comma-separated list. If an extra address is unavailable at startup, the
+primary listener still starts. Restart the wake listener when that address is
+available again.
+
+Add the Echo's Tailscale IP to `JARVIS_SATELLITE_ALLOWED_IPS`. Allow TCP `8879`
+and `10300` from the Echo to Jarvis in the tailnet policy and check that the host
+firewall permits the connections. For scheduled playback, also allow TCP `6053`
+from Jarvis to the Echo and TCP `10401` from the Echo to Jarvis, or use the
+configured announcement port.
+
 ## Scheduled voice delivery
 
 Register each Echo in the mode env to send scheduled results and reminders
@@ -136,11 +153,31 @@ enabled.
 Echo playback uses the device's encrypted ESPHome connection. Follow the
 [firewall rules](#firewall-rules) for the playback command and audio fetch.
 Jarvis opens the audio listener for a single fetch and closes it afterward.
-Run the scheduler on the host that owns the configured LAN address. An audio
-fetch confirms delivery to the device.
+Run the scheduler on the host that owns the configured callback address. An
+audio fetch confirms delivery to the device.
+
+Each speaker can set an optional `callback_host` to a concrete Jarvis IP
+address. When omitted, the audio listener uses `JARVIS_SATELLITE_HOST`. For a
+remote Echo, set `address` to the Echo's Tailscale IP and `callback_host` to
+Jarvis's Tailscale IP. Keep the same speaker ID when moving it so existing
+reminders and scheduled tasks keep their destination.
 
 If the Echo misses a recurring reminder, Jarvis records that occurrence as
 unspoken and keeps the next occurrence scheduled.
+
+## Set a default location for each Echo
+
+An entry in `JARVIS_ECHO_SPEAKERS` can include `"location": "Salem, Oregon"`
+and an optional `postal_code`. Jarvis identifies the registered speaker from
+the connection and uses that city for location-dependent requests such as
+“What's the weather here?” An explicitly requested location still takes
+precedence. Jarvis uses the configured location even if you are testing the
+remote device at home. The setting does not change the host time zone.
+
+If you configure the city alone, the speaker has no default postal code.
+Tools that need an exact code can ask for one. Native voice, Web, and CLI use
+the mode defaults. New tasks scheduled by the Echo save its location at
+creation, independently of which speaker plays the finished result.
 
 ## Limits
 
@@ -186,8 +223,8 @@ does not appear here.
 - **No `Satellite ready` line:** check that the mode has the bridge enabled and
   a satellite key set. Check the wake terminal for startup errors such as a
   port already being in use. Both listeners must start before the line appears.
-- **The Echo says it cannot reach a server:** check `JARVIS_SATELLITE_HOST` is
-  the address the Echo uses, that the Echo's address is in
+- **The Echo says it cannot reach a server:** check the host address is listed
+  in `Satellite ready`, that the Echo's address is in
   `JARVIS_SATELLITE_ALLOWED_IPS`, and that no firewall blocks the two ports.
 - **Speech fails only on the Echo:** test the same mode on the host with
   `./bin/say.sh "test"` (or `say-local.sh`) and `bin/stt.py --mode <mode> <wav>`.

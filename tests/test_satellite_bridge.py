@@ -11,6 +11,7 @@ import wave
 from dataclasses import replace
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -391,6 +392,55 @@ def test_satellite_does_not_announce_ready_if_chat_port_is_taken(capsys):
         with pytest.raises(SystemExit, match="1"):
             asyncio.run(satellite_bridge.serve(config))
     assert "Satellite ready" not in capsys.readouterr().out
+
+
+def test_satellite_serves_speech_and_chat_on_both_addresses(monkeypatch):
+    addresses = {"127.0.0.1", "127.0.0.2"}
+    speech_endpoints = []
+    start_server = asyncio.start_server
+
+    async def record_speech_sockets(*args, **kwargs):
+        server = await start_server(*args, **kwargs)
+        speech_endpoints.extend(sock.getsockname() for sock in server.sockets)
+        return server
+
+    async def check_connections(server):
+        chat_endpoints = [sock.getsockname() for listener in server.servers for sock in listener.sockets]
+        assert {host for host, _ in chat_endpoints} == addresses
+        assert {host for host, _ in speech_endpoints} == addresses
+        async with httpx.AsyncClient(trust_env=False) as client:
+            for host, port in chat_endpoints:
+                reply = await client.post(f"http://{host}:{port}{CHAT}", json=FIRST_TURN)
+                assert reply.status_code == 401
+        for host, port in speech_endpoints:
+            reader, writer = await asyncio.open_connection(host, port)
+            try:
+                await satellite_bridge.write_event(writer, "describe", {})
+                reply = await asyncio.wait_for(satellite_bridge.read_event(reader), 2)
+                assert reply is not None and reply[0] == "info"
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+    monkeypatch.setattr(satellite_bridge.asyncio, "start_server", record_speech_sockets)
+    monkeypatch.setattr(satellite_bridge._ChatServer, "main_loop", check_connections)
+    asyncio.run(satellite_bridge.serve(replace(CONFIG, extra_hosts=("127.0.0.2",), chat_port=0, speech_port=0)))
+
+
+def test_satellite_keeps_primary_listener_when_extra_address_is_busy(monkeypatch, capsys):
+    async def check_primary(server):
+        listening = [sock.getsockname()[0] for listener in server.servers for sock in listener.sockets]
+        assert listening == ["127.0.0.1"]
+
+    monkeypatch.setattr(satellite_bridge._ChatServer, "main_loop", check_primary)
+    with socket.socket() as occupied:
+        occupied.bind(("127.0.0.2", 0))
+        occupied.listen()
+        config = replace(CONFIG, extra_hosts=("127.0.0.2",), chat_port=occupied.getsockname()[1], speech_port=0)
+        asyncio.run(satellite_bridge.serve(config))
+    output = capsys.readouterr()
+    assert "Satellite ready" in output.out
+    assert "Skipping extra listener 127.0.0.2" in output.err
 
 
 async def _speech_session(config, events):

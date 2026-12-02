@@ -32,7 +32,12 @@ from config_loader import (
     load_config,
 )
 from service_logger import ServiceLogger
-from voice_delivery import SILENT, speak_delivered_result, stored_voice_delivery
+from voice_delivery import (
+    SILENT,
+    speak_delivered_result,
+    stored_voice_delivery,
+    stored_voice_location_overrides,
+)
 
 from api.managers.scheduled_task_manager import ScheduledTaskManager
 
@@ -137,8 +142,14 @@ def _delivery_word_target(*, multi_turn: bool) -> int:
     return max(1, get_int(f"JARVIS_WAKE_{setting}", get_int(f"JARVIS_{setting}", default)))
 
 
-def _run_query_task(mode: str, query: str, *, quiet: bool = False, speaker_bound: bool = False) -> dict:
-    with config_scope(mode, overrides={"STATUS_UPDATES_ENABLED": "false"} if quiet or speaker_bound else None):
+def _run_query_task(
+    mode: str, query: str, *, quiet: bool = False, speaker_bound: bool = False,
+    location_overrides: dict[str, str] | None = None,
+) -> dict:
+    overrides = dict(location_overrides or {})
+    if quiet or speaker_bound:
+        overrides["STATUS_UPDATES_ENABLED"] = "false"
+    with config_scope(mode, overrides=overrides):
         from orchestrator_v2 import Orchestrator
 
         from lib.background_tasks.admission import reject_background_result
@@ -156,8 +167,12 @@ def _run_query_task(mode: str, query: str, *, quiet: bool = False, speaker_bound
 
 def _run_workflow_task(
     mode: str, workflow_id: str, query: str | None = None, *, quiet: bool = False,
+    location_overrides: dict[str, str] | None = None,
 ) -> dict:
-    with config_scope(mode, overrides={"STATUS_UPDATES_ENABLED": "false"} if quiet else None):
+    overrides = dict(location_overrides or {})
+    if quiet:
+        overrides["STATUS_UPDATES_ENABLED"] = "false"
+    with config_scope(mode, overrides=overrides):
         from executor import ToolExecutor
         from pipeline_executor import PipelineExecutor
         from tool_schema import get_tool_registry
@@ -207,16 +222,21 @@ def _run_workflow_task(
 
 def _execute_scheduled_task(task: dict, payload: dict) -> dict:
     """Dispatch one scheduled task inside its isolated worker process."""
-    destination = stored_voice_delivery(task.get('metadata'))
+    metadata = _parse_json_field(task.get('metadata'))
+    destination = stored_voice_delivery(metadata)
+    location_overrides = stored_voice_location_overrides(metadata)
     quiet = destination is not None
     speaker_bound = quiet and destination != SILENT
     if task['task_type'] == 'query':
         return _run_query_task(
             task['mode'], payload.get('query', ''), quiet=quiet,
-            speaker_bound=speaker_bound,
+            speaker_bound=speaker_bound, location_overrides=location_overrides,
         )
     if task['task_type'] == 'workflow':
-        return _run_workflow_task(task['mode'], task['task_target'], payload.get('query'), quiet=quiet)
+        return _run_workflow_task(
+            task['mode'], task['task_target'], payload.get('query'),
+            quiet=quiet, location_overrides=location_overrides,
+        )
     raise ValueError(f"Unsupported task_type: {task['task_type']}")
 
 

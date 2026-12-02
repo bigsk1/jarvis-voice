@@ -34,10 +34,14 @@ def runner(monkeypatch):
 
     class Orchestrator:
         def __init__(self, mode):
+            from config_loader import get_config_value
+
             self.registry = Registry()
             observed['mode'] = mode
             observed['active_mode'] = os.environ['JARVIS_MODE']
             observed['context'] = os.environ.get('JARVIS_OVERRIDE_AUTO_CONTEXT_ENABLED')
+            observed['location'] = get_config_value('JARVIS_DEFAULT_LOCATION')
+            observed['postal_code'] = get_config_value('JARVIS_DEFAULT_POSTAL_CODE')
             print('MCP startup noise')
             print('provider diagnostic', file=sys.stderr)
             os.write(1, b'native stdout noise\n')
@@ -85,6 +89,28 @@ def test_voice_origin_scopes_the_original_utterance_to_execution(runner):
     assert run(["--json", "--request-source", "voice", "--voice-origin", "echo", request]) == 0
     assert json.loads(observed['voice_delivery']) == {"origin": "echo", "request": request, "recent": []}
     assert export_voice_delivery_context() is None
+
+
+def test_registered_echo_uses_its_location_only_during_the_voice_turn(runner, monkeypatch):
+    from config_loader import get_config_value
+
+    monkeypatch.setenv('JARVIS_OVERRIDE_JARVIS_DEFAULT_LOCATION', 'Home City')
+    monkeypatch.setenv('JARVIS_OVERRIDE_JARVIS_DEFAULT_POSTAL_CODE', '12345')
+    monkeypatch.setenv('JARVIS_OVERRIDE_JARVIS_ECHO_SPEAKERS', json.dumps({
+        'echo_away': {'name': 'Echo Away', 'address': '192.0.2.7', 'key_file': '/test/key',
+                      'location': 'Away City'},
+    }))
+    run, observed, _ = runner
+    request = 'What is the weather in Seattle?'
+    assert run(['--json', '--request-source', 'voice', '--voice-origin', 'echo_away', request]) == 0
+    assert (observed['location'], observed['postal_code']) == ('Away City', '')
+    assert observed['request'] == request
+    assert json.loads(observed['voice_delivery'])['location_defaults'] == {
+        'location': 'Away City', 'postal_code': '',
+    }
+    assert get_config_value('JARVIS_DEFAULT_LOCATION') == 'Home City'
+    assert run(['--json', '--request-source', 'voice', '--voice-origin', 'native', request]) == 0
+    assert (observed['location'], observed['postal_code']) == ('Home City', '12345')
 
 
 @pytest.mark.parametrize('as_json', [False, True])

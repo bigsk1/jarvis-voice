@@ -44,11 +44,35 @@ class Speaker:
     name: str
     address: str | None = None
     key_file: Path | None = None
+    callback_host: str | None = None
+    location: str = ""
+    postal_code: str = ""
 
 
 def _ip_address(address: str) -> str:
     ip = ipaddress.ip_address(address)
     return str(ip.ipv4_mapped or ip) if isinstance(ip, ipaddress.IPv6Address) else str(ip)
+
+
+def _location_defaults(settings: object) -> dict[str, str] | None:
+    if not isinstance(settings, dict):
+        return None
+    location = settings.get("location")
+    if not isinstance(location, str) or not (location := " ".join(location.split())) or len(location) > 120:
+        return None
+    postal_code = settings.get("postal_code", "")
+    if not isinstance(postal_code, str) or not re.fullmatch(r"[A-Za-z0-9 -]{0,16}", postal_code):
+        return None
+    return {"location": location, "postal_code": postal_code.strip()}
+
+
+def _location_overrides(defaults: dict[str, str] | None) -> dict[str, str]:
+    if defaults is None:
+        return {}
+    return {
+        "JARVIS_DEFAULT_LOCATION": defaults["location"],
+        "JARVIS_DEFAULT_POSTAL_CODE": defaults["postal_code"],
+    }
 
 
 def _speakers() -> dict[str, Speaker]:
@@ -79,7 +103,17 @@ def _speakers() -> dict[str, Speaker]:
             if address in addresses:
                 raise ValueError
             addresses.add(address)
-            speakers[identifier] = Speaker(identifier, name.strip(), address, Path(key_file).expanduser())
+            callback_host = entry.get("callback_host")
+            if callback_host is not None:
+                if not isinstance(callback_host, str):
+                    raise ValueError
+                callback_host = _ip_address(callback_host.strip())
+                if ipaddress.ip_address(callback_host).is_unspecified:
+                    raise ValueError
+            speakers[identifier] = Speaker(
+                identifier, name.strip(), address, Path(key_file).expanduser(), callback_host,
+                **(_location_defaults(entry) or {}),
+            )
     except (ValueError, RuntimeError):
         raise VoiceDeliveryError("The Echo speaker configuration is invalid.") from None
     return speakers
@@ -100,13 +134,23 @@ def speaker_for_echo(peer: str) -> str:
 @contextmanager
 def voice_delivery_context(
     origin: str, transcript: str, history: Sequence[Mapping[str, str]] = (),
-) -> Iterator[None]:
+) -> Iterator[dict[str, str]]:
     """Keep the authenticated origin and relevant utterances for this CLI turn."""
     recent = [{"role": message["role"], "content": message["content"][:600]} for message in history[-2:]]
-    value = json.dumps({"origin": origin, "request": transcript[:6000], "recent": recent})
-    token = _VOICE_CONTEXT.set(value)
+    context: dict = {"origin": origin, "request": transcript[:6000], "recent": recent}
+    defaults = None
     try:
-        yield
+        speaker = _speakers().get(origin)
+    except VoiceDeliveryError:
+        speaker = None
+    if speaker is not None and speaker.address is not None:
+        context["speaker_name"] = " ".join(speaker.name.split())[:120]
+        if speaker.location:
+            defaults = {"location": speaker.location, "postal_code": speaker.postal_code}
+            context["location_defaults"] = defaults
+    token = _VOICE_CONTEXT.set(json.dumps(context))
+    try:
+        yield _location_overrides(defaults)
     finally:
         _VOICE_CONTEXT.reset(token)
 
@@ -116,14 +160,41 @@ def export_voice_delivery_context() -> str | None:
     return _VOICE_CONTEXT.get()
 
 
-def stored_voice_delivery(metadata: object) -> str | None:
-    """Read the destination from new records and tolerate older metadata."""
+def current_echo_guidance() -> str:
+    """Describe the registered device without inferring the user's physical location."""
+    context = _metadata_dict(_VOICE_CONTEXT.get())
+    name = context.get("speaker_name")
+    if not name:
+        return ""
+    guidance = f"The request originated on the registered Echo speaker {json.dumps(name, ensure_ascii=False)}."
+    if context.get("location_defaults"):
+        guidance += ' For location-dependent requests, "here" and "nearby" use this speaker’s configured default location.'
+    return guidance
+
+
+def _metadata_dict(metadata: object) -> dict:
     if isinstance(metadata, str):
         try:
             metadata = json.loads(metadata)
         except ValueError:
-            return None
-    value = metadata.get("voice_delivery") if isinstance(metadata, dict) else None
+            return {}
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def requested_voice_location() -> dict[str, str] | None:
+    """Read the origin-location snapshot supplied by the voice launcher to scheduling tools."""
+    context = _metadata_dict(os.environ.get(VOICE_DELIVERY_ENV))
+    return _location_defaults(context.get("location_defaults"))
+
+
+def stored_voice_location_overrides(metadata: object) -> dict[str, str]:
+    """Restore a scheduled task's origin-location defaults, if saved."""
+    return _location_overrides(_location_defaults(_metadata_dict(metadata).get("voice_location")))
+
+
+def stored_voice_delivery(metadata: object) -> str | None:
+    """Read the destination from new records and tolerate older metadata."""
+    value = _metadata_dict(metadata).get("voice_delivery")
     return value if isinstance(value, str) and _SPEAKER_ID.fullmatch(value) else None
 
 
@@ -266,7 +337,7 @@ def speak_delivered_result(destination: str, text: str, mode: str) -> None:
         try:
             from echo_announcements import EchoAnnouncementError, play_echo_announcement
 
-            host = (get_config_value("JARVIS_SATELLITE_HOST", "") or "").strip()
+            host = speaker.callback_host or (get_config_value("JARVIS_SATELLITE_HOST", "") or "").strip()
             port = get_int("JARVIS_VOICE_ANNOUNCEMENT_PORT", 10401)
             if not host or speaker.address is None or speaker.key_file is None:
                 raise VoiceDeliveryError("The Echo announcement address or key file is missing.")
@@ -276,7 +347,7 @@ def speak_delivered_result(destination: str, text: str, mode: str) -> None:
                 synthesize_wav(text, mode, path)
                 try:
                     # Reminders and scheduled tasks use separate processes but
-                    # serve audio on the same LAN port.
+                    # share the announcement port.
                     lock = Path(tempfile.gettempdir()) / f"jarvis-echo-announcement-{port}.lock"
                     with FileLock(lock, timeout=35):
                         play_echo_announcement(address=speaker.address, noise_psk=key, host=host, port=port,

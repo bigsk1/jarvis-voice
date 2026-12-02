@@ -38,6 +38,7 @@ from provider_errors import classify_provider_error, friendly_provider_error, is
 from tool_schema import ToolRegistry, _merged_ghost_tool_names
 from tts_style_tags import tts_style_tags_instruction
 from user_profile import append_profile_card_for_router_direct_answer
+from voice_delivery import current_echo_guidance
 
 
 @dataclass
@@ -160,9 +161,12 @@ def _apply_request_system_policies(
     if (prompt is not None and not chat_only and background_selected
             and _BACKGROUND_RECEIPT_SYSTEM_POLICY not in prompt):
         prompt = "\n\n".join((_BACKGROUND_RECEIPT_SYSTEM_POLICY, prompt))
-    if (prompt is not None and request_source == "voice"
-            and _VOICE_REQUEST_SYSTEM_POLICY not in prompt):
-        prompt = "\n\n".join((_VOICE_REQUEST_SYSTEM_POLICY, prompt))
+    if prompt is not None and request_source == "voice":
+        if _VOICE_REQUEST_SYSTEM_POLICY not in prompt:
+            prompt = "\n\n".join((_VOICE_REQUEST_SYSTEM_POLICY, prompt))
+        echo_guidance = current_echo_guidance()
+        if echo_guidance and echo_guidance not in prompt:
+            prompt = "\n\n".join((prompt, echo_guidance))
     if chat_only:
         prompt = "\n\n".join(part for part in (prompt, _CHAT_ONLY_SYSTEM_POLICY) if part)
     return prompt
