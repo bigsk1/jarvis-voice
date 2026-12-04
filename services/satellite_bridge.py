@@ -48,6 +48,7 @@ from config_loader import get_bool, get_config_value, get_int, load_config  # no
 from jarvis_cli import MAX_VOICE_HISTORY_CHARS, MAX_VOICE_HISTORY_MESSAGES  # noqa: E402
 from speech_output import SPEECH_RATE, synthesize_pcm  # noqa: E402
 from voice_delivery import speaker_for_echo  # noqa: E402
+from voice_dismissal import is_voice_dismissal  # noqa: E402
 
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_EVENT_HEADER_BYTES = 64 * 1024
@@ -406,7 +407,9 @@ def create_app(config: SatelliteConfig) -> FastAPI:
             delayed is not None and isinstance(previous, dict)
             and previous.get("role") == "assistant" and previous.get("content") == PENDING_QUESTION
         )
-        if answering_check and words in NO_TO_CHECK:
+        if is_voice_dismissal(query):
+            reply = TurnReply("Okay.", "voice_dismissed")
+        elif answering_check and words in NO_TO_CHECK:
             reply = TurnReply("Okay. You can say 'check my last request' later.")
         elif words in CHECK_LAST_REQUEST or (answering_check and words in YES_TO_CHECK):
             if delayed is None:

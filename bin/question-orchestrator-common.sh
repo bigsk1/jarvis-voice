@@ -38,7 +38,7 @@ run_native_questions() {
         followup_seconds=4
     fi
 
-    local timestamp mic_wav transcript_file transcript control_phrase dismissal
+    local timestamp mic_wav transcript_file transcript control_phrase
     local result result_fd error_log speech normalized_speech ok spoken_question
     local history='[]'
     local -a history_options=() voice_options=()
@@ -75,17 +75,11 @@ run_native_questions() {
     trap 'if [ "${#NATIVE_ORCHESTRATOR_PIDS[@]}" -gt 0 ]; then wait "${NATIVE_ORCHESTRATOR_PIDS[@]}" || true; fi' EXIT
 
     while true; do
-        control_phrase=$(normalize_control_phrase "$transcript")
-        if [ "$wake_session" = true ]; then
-            dismissal=${control_phrase#hey, }
-            dismissal=${dismissal#hey }
-            case "$dismissal" in
-                "i didn't call you"|"i didn’t call you"|"i did not call you")
-                    echo "Wake dismissed. Returning to listening."
-                    return 0
-                    ;;
-            esac
+        if [ "$wake_session" = true ] && python3 "$PROJECT_ROOT/lib/voice_dismissal.py" <<<"$transcript"; then
+            echo "Voice turn dismissed. Returning to listening."
+            return 0
         fi
+        control_phrase=$(normalize_control_phrase "$transcript")
         case "$control_phrase" in
             bye|goodbye) return 0 ;;
             exit|quit|"stop listening"|"go to sleep"|sleep)

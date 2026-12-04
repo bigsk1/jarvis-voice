@@ -35,7 +35,11 @@ def write_executable(path: Path, body: str) -> None:
         ("farewell", 1, "capture", 0),
         ("initial-farewell", 0, None, 0),
         ("initial-dismissal", 0, None, 0),
+        ("initial-never-mind", 0, None, 0),
+        ("initial-not-talking", 0, None, 0),
         ("dismissal", 1, "capture", 0),
+        ("nevermind-followup", 1, "capture", 0),
+        ("appended-request", 0, "played:Reminder cancelled.", 0),
         ("statement", 0, "played:See you tomorrow.", 0),
         ("disabled", 0, "played:Did you mean tomorrow?", 0),
         ("custom-window", 1, "played:See you tomorrow.", 0),
@@ -57,6 +61,7 @@ def test_native_wake_session(tmp_path, mode, scenario, captures, last_event, exi
     (checkout / "lib").mkdir()
     for name in (script_name, "question-orchestrator-common.sh"):
         shutil.copyfile(ROOT / "bin" / name, script_dir / name)
+    shutil.copyfile(ROOT / "lib/voice_dismissal.py", checkout / "lib/voice_dismissal.py")
     (checkout / "lib/config_loader.sh").write_text(
         'load_config() {\n'
         '    AUDIO_DIR="$TEST_AUDIO_DIR"\n'
@@ -84,6 +89,12 @@ case "$1" in
                 echo 'Bye.'
             elif [[ "$TEST_SCENARIO" == "initial-dismissal" ]]; then
                 echo 'Hey, I didn’t call you.'
+            elif [[ "$TEST_SCENARIO" == "initial-never-mind" ]]; then
+                echo 'Hey Jarvis, never mind…'
+            elif [[ "$TEST_SCENARIO" == "initial-not-talking" ]]; then
+                echo 'Hey, I wasn’t talking to you.'
+            elif [[ "$TEST_SCENARIO" == "appended-request" ]]; then
+                echo 'Never mind, cancel my reminder.'
             else
                 echo 'Remind me to water the plants.'
             fi
@@ -93,6 +104,8 @@ case "$1" in
             echo 'Goodbye!'
         elif [[ "$TEST_SCENARIO" == "dismissal" ]]; then
             echo 'I did not call you.'
+        elif [[ "$TEST_SCENARIO" == "nevermind-followup" ]]; then
+            echo 'hey,never mind'
         elif [[ "$TEST_SCENARIO" == "delivery-clarification" ]]; then
             echo 'Office, please.'
         elif [[ "$4" == *-followup-2.wav ]]; then
@@ -101,16 +114,18 @@ case "$1" in
             echo 'Yes.'
         fi
         ;;
+    */voice_dismissal.py) exec "$TEST_PYTHON" "$@" ;;
     */orchestrator_v2.py)
         if [[ "$TEST_SCENARIO" != standalone* ]]; then
             [[ " $* " == *" --voice-origin native "* ]]
         fi
         case "${@: -1}" in
-            'Remind me to water the plants.')
+            'Remind me to water the plants.'|'Never mind, cancel my reminder.')
                 [[ " $* " != *" --voice-history-stdin "* ]]
                 ok=true
                 answer='Did you mean tomorrow?'
                 if [[ "$TEST_SCENARIO" == "statement" ]]; then answer='See you tomorrow.'; fi
+                if [[ "$TEST_SCENARIO" == "appended-request" ]]; then answer='Reminder cancelled.'; fi
                 if [[ "$TEST_SCENARIO" == "failed-result" ]]; then ok=false; fi
                 if [[ "$TEST_SCENARIO" == *delivery-clarification ]]; then
                     printf '%s\n' '{"ok":false,"speech":"Which speaker would you like?","error_code":"invalid_voice_delivery","completion":"rejected","retry_safe":false}'
@@ -188,6 +203,7 @@ esac
         TEST_SCENARIO=scenario,
         TEST_FOLLOWUP_SECONDS={"custom-window": "2", "disabled": "0"}.get(scenario, ""),
         TEST_MODE=mode,
+        TEST_PYTHON=sys.executable,
     )
     env.pop("JARVIS_TTS_OUTPUT_FILE", None)
     arg = "Remind me to water the plants." if scenario.startswith("standalone") else "--wake-session"
@@ -211,7 +227,7 @@ esac
             _, stderr = process.communicate(timeout=5)
         assert (observed[-1] if observed else None) == last_event, stderr
         assert process.returncode == exit_status, stderr
-    assert cleaned.exists() is (scenario not in {"initial-farewell", "initial-dismissal"})
+    assert cleaned.exists() is (not scenario.startswith("initial-"))
     final_events = events.read_text().splitlines() if events.exists() else []
     assert (final_events[-1] if final_events else None) == last_event
     assert final_events.count("capture") == captures

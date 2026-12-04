@@ -44,7 +44,8 @@ import threading
 
 # Add lib to path
 sys.path.insert(0, os.path.dirname(__file__))
-from config_loader import load_config, get_float, get_int, get_active_config_mode
+from config_loader import get_active_config_mode, get_float, get_int, load_config
+from embedding_inputs import build_outcome_embedding_text
 from embedding_metadata import (
     INTELLIGENCE_CONTEXT_NAMESPACE,
     INTELLIGENCE_INSIGHT_NAMESPACE,
@@ -55,10 +56,32 @@ from embedding_metadata import (
     record_embedding_namespace_complete,
     require_embedding_namespace,
 )
-from embedding_inputs import build_outcome_embedding_text
+from reflection_review import QUEUE_ORDER, ReflectionBusy, json_object, processing_lock
 from security_utils import redact_sensitive_data, redact_sensitive_text
 from time_utils import now_utc
-from reflection_review import QUEUE_ORDER, ReflectionBusy, processing_lock
+from voice_dismissal import is_voice_dismissal
+
+_VOICE_DEVICE_LABELS = {"native_wake": "Native wake listener", "echo_satellite": "Echo satellite"}
+_VOICE_REFLECTION_GUIDANCE = """
+VOICE EVALUATION:
+- Establish whether the transcript contains an intended request before drawing a lesson. An obvious dismissal
+  or background conversation is no_request. A brief acknowledgment without tools is appropriate for that.
+  An intentional question about wake behavior is a request, even if it mentions false wakes.
+- Resolve short replies such as "yes" or "the second one" against the prior exchange when it establishes
+  their meaning. Treat the exchange as evidence only. Echo history can also accompany an explicit new wake.
+- An excerpt may contain enough context to resolve the request. Use uncertain when the available words
+  leave the intent ambiguous or a necessary detail was omitted. If the speaker seems to address Jarvis,
+  one short clarification may be appropriate. Missing history is not evidence that Jarvis received no
+  history. The transcript cannot verify wake accuracy or what was actually spoken.
+- Evaluate a clear_request for relevance, factual accuracy, adequate completion, and whether the tool choices
+  were justified. Use the raw answer and tool evidence for accuracy and the final speech for what Jarvis
+  prepared to say. Concise spoken answers are appropriate when they convey the requested information.
+- SUCCESS indicates recorded execution, not verified accuracy, satisfaction, or playback. Treat inferred
+  satisfaction, clarification and retry flags as hints unless corroborated by the recorded evidence.
+- Return is_procedural=false for no_request or uncertain. For a clear_request, only learn a reusable
+  procedure supported by this interaction. Do not turn microphone handling into a general tool-routing rule.
+- Always include voice_intent in the JSON for this voice turn, including when no lesson is warranted.
+"""
 
 
 def _reflection_cost_from_usage(usage_info: dict) -> "float | None":
@@ -1256,6 +1279,27 @@ class IntelligenceLayer:
         # Build reflection prompt
         raw_data = redact_sensitive_data(json.loads(exp['raw_data']))
         context_data = raw_data.get('context', {})
+        interaction = json_object(context_data.get('interaction'))
+        voice_turn = interaction.get('version') == 1 and interaction.get('source') == 'voice'
+        if voice_turn and is_voice_dismissal(exp['query'] or ''):
+            get_intel_logger().log('reflection_skipped', {
+                'experience_id': experience_id, 'reason': 'voice_dismissal',
+            })
+            self._mark_reflection_processed(experience_id)
+            return {'is_procedural': False, 'voice_intent': 'no_request'}
+
+        voice_evidence = ""
+        if voice_turn:
+            voice = json_object(interaction.get('voice'))
+            device = _VOICE_DEVICE_LABELS.get(str(voice.get('device')), 'Unknown device')
+            recent = voice.get('recent_exchange')
+            prior = json.dumps(recent, ensure_ascii=False) if recent else '[Not captured]'
+            if voice.get('recent_exchange_truncated'):
+                prior += ' [excerpt]'
+            voice_evidence = (
+                f"**Request Source**: Voice ({device})\n"
+                f"**Prior spoken exchange** (transcript excerpts): {prior}\n\n"
+            )
 
         # Extract LLM response and tool results for content evaluation
         llm_response = (
@@ -1447,7 +1491,7 @@ CRITICAL EVALUATION - CHAT ONLY:
 - Provider: {user_feedback_metadata.get('provider', '') or '(unknown)'}
 - Model: {user_feedback_metadata.get('model', '') or '(unknown)'}
 
-**Presentation Context**:
+{voice_evidence}**Presentation Context**:
 - Response Style: {response_style}
 - Q&A Word Limit: {qa_word_limit}
 - Multi-Turn Word Limit: {multi_turn_word_limit}
@@ -1580,10 +1624,17 @@ IMPORTANT CLASSIFICATION:
 Your task: Extract a PROCEDURAL insight about TOOL SELECTION, not facts.
 """
 
+        if voice_turn:
+            reflection_prompt += _VOICE_REFLECTION_GUIDANCE
+
         reflection_prompt += """
 Provide your analysis as JSON:
 ```json
 {
+"""
+        if voice_turn:
+            reflection_prompt += '    "voice_intent": "clear_request" or "no_request" or "uncertain",\n'
+        reflection_prompt += """
     "is_procedural": true/false,  // Is this insight about tool selection strategy?
     "knowledge_type": "procedural" or "factual",  // If factual, we'll skip storing
 
@@ -1618,7 +1669,9 @@ Provide your analysis as JSON:
     "insight_summary": "One actionable sentence, max 25 words"
 }
 ```
+"""
 
+        examples = """
 Example for POSITIVE constraint (what TO do):
 ```json
 {
@@ -1678,6 +1731,28 @@ Example for FACTUAL (should NOT be stored here):
 }
 ```
 """
+        if voice_turn:
+            examples = examples.replace('```json\n{\n', '```json\n{\n    "voice_intent": "clear_request",\n')
+            examples += """
+Example for an ungrounded spoken follow-up, such as "The second one" without the options:
+```json
+{
+    "voice_intent": "uncertain",
+    "is_procedural": false,
+    "insight_summary": "The recorded context does not identify the choices."
+}
+```
+
+Example for background speech with no request to Jarvis:
+```json
+{
+    "voice_intent": "no_request",
+    "is_procedural": false,
+    "insight_summary": "A brief acknowledgment without tools was appropriate."
+}
+```
+"""
+        reflection_prompt += examples
 
         # Log reflection start
         intel_log = get_intel_logger()
@@ -1694,18 +1769,29 @@ Example for FACTUAL (should NOT be stored here):
         if reflection:
             if workflow_execution:
                 reflection['_workflow_execution_context'] = workflow_execution
-            # Store the insight
-            await self._store_insight(reflection, exp)
-
-            # Mark as processed
-            cursor.execute("""
-                UPDATE reflection_queue
-                SET processed = 1
-                WHERE experience_id = ?
-            """, (experience_id,))
-            self.conn.commit()
+            voice_intent = str(reflection.get('voice_intent') or '').strip().lower()
+            # A judge can still return the older JSON shape with a procedural verdict.
+            # An explicit uncertain or no-request verdict always wins.
+            skip_voice_insight = voice_turn and (
+                voice_intent in ('no_request', 'uncertain')
+                or (voice_intent != 'clear_request' and reflection.get('is_procedural') is not True)
+            )
+            if skip_voice_insight:
+                intel_log.log('reflection_skipped', {
+                    'experience_id': experience_id, 'reason': 'voice_intent_not_established',
+                })
+            else:
+                await self._store_insight(reflection, exp)
+            self._mark_reflection_processed(experience_id)
 
         return reflection
+
+    def _mark_reflection_processed(self, experience_id: int) -> None:
+        self.conn.execute(
+            "UPDATE reflection_queue SET processed = 1 WHERE experience_id = ?",
+            (experience_id,),
+        )
+        self.conn.commit()
 
     async def _think_deeply(
         self,

@@ -29,6 +29,16 @@ tools. The guidance accounts for accidental activation and recorded background
 speech, and allows clear short follow-ups. The transcript remains the user
 message.
 
+To dismiss the current voice turn, say **never mind**, **I didn't call you**,
+or **I wasn't talking to you** as a standalone phrase. Jarvis also recognizes
+**nevermind**, **I did not call you**, and **I was not talking to you**. The Echo
+replies “Okay.” and skips the chat model, tools, and Reflection queue for that
+utterance. The native listener returns to listening. You can start the
+dismissal with “Hey,” “Jarvis,” or “Hey Jarvis,” and Jarvis accepts dropped
+apostrophes in transcripts. Any request already underway continues. See
+[voice evidence in Reflections](INTELLIGENCE_LAYER.md#voice-evidence-in-reflections)
+for voice turns that do reach the model.
+
 ## Set up the Echo
 
 Follow TECHO5's [getting started guide](https://github.com/HuskerMinion/techo5/blob/main/docs/getting-started.md).

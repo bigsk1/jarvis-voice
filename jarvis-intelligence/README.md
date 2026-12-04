@@ -89,10 +89,11 @@ Web Completion Guard repair calls retain the original user request and Web
 source, while their existing learning-disabled policy prevents extra repair
 experiences. Explicit workflow commands retain their existing recording bypass.
 
-Only the original request and source are added to new experience metadata.
-The queue does not collect extra conversation snapshots, tool payloads or
-attachment excerpts, or add them to the reflection prompt. Priority controls
-queue order rather than confidence in an insight.
+For native wake and Echo turns, Reflection can also receive the device type and
+bounded, redacted excerpts from the latest prior spoken exchange. Older Voice
+entries may lack those details. Other sources keep the original request and
+source in experience metadata. Priority controls queue order. See
+[voice evidence in Reflections](../docs/INTELLIGENCE_LAYER.md#voice-evidence-in-reflections).
 
 Batch processing uses the selected mode's priority queue, including while search
 is active. **Process 20** runs at most four requests of five, with progress and a

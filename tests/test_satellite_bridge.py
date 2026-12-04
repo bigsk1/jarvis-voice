@@ -96,6 +96,49 @@ def test_chat_still_limits_the_current_user_message(chat):
     assert turns == []
 
 
+@pytest.mark.parametrize("phrase", [
+    "I didn't call you.",
+    "Hey, I didn’t call you!",
+    "HEY I DID NOT CALL YOU",
+    "I didnt call you",
+    "Never mind.",
+    "Nevermind!",
+    "never mind…",
+    "Jarvis, never mind",
+    "Hey Jarvis, never mind",
+    "hey,never mind",
+    "Hey, I wasn't talking to you.",
+    "I wasn’t talking to you.",
+    "I wasnt talking to you",
+    "I was not talking to you.",
+])
+def test_echo_dismissal_acknowledges_without_running_a_turn(chat, phrase, caplog):
+    client, turns = chat
+    payload = {"messages": [{"role": "user", "content": phrase}]}
+
+    with caplog.at_level("INFO", logger=satellite_bridge.REQUEST_LOG.name):
+        result = client.post(CHAT, headers=HEADERS, json=payload)
+
+    assert result.status_code == 200
+    assert result.json()["choices"][0]["message"] == {"role": "assistant", "content": "Okay."}
+    assert turns == []
+    assert '"outcome":"voice_dismissed"' in caplog.text
+    assert phrase not in caplog.text
+
+
+@pytest.mark.parametrize("phrase", [
+    "Translate 'I didn't call you' to Spanish.",
+    "Never mind, cancel my reminder.",
+    "Hey Jarvis, never mind… set a timer instead.",
+])
+def test_chat_does_not_dismiss_a_request_with_the_phrase_inside_it(chat, phrase):
+    client, turns = chat
+    result = client.post(CHAT, headers=HEADERS, json={"messages": [{"role": "user", "content": phrase}]})
+
+    assert result.status_code == 200
+    assert turns == [(phrase, "local", [])]
+
+
 @pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer wrong"}])
 def test_chat_rejects_a_missing_or_wrong_key_before_running_a_turn(chat, headers):
     client, turns = chat
@@ -279,6 +322,7 @@ while not cleanup.exists():
             assert question == satellite_bridge.PENDING_QUESTION
             assert question.endswith("?")
             followup = (original, ("assistant", question))
+            assert post(echo, *followup, user("Never mind.")) == "Okay."
             assert post(echo, *followup, user("Yes, please.")) == satellite_bridge.PENDING_REPLY
             assert post(echo, *followup, user("No, thanks.")) == "Okay. You can say 'check my last request' later."
             with TestClient(app, client=("192.0.2.8", 50400)) as other_echo:

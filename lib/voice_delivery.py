@@ -19,10 +19,12 @@ from filelock import FileLock
 
 try:
     from config_loader import config_scope, get_config_value, get_int
+    from security_utils import redact_sensitive_text
 except ModuleNotFoundError as exc:
-    if exc.name != "config_loader":
+    if exc.name not in {"config_loader", "security_utils"}:
         raise
     from lib.config_loader import config_scope, get_config_value, get_int
+    from lib.security_utils import redact_sensitive_text
 
 VOICE_DELIVERY_ENV = "JARVIS_INTERNAL_VOICE_DELIVERY"
 NATIVE_SPEAKER = "native"
@@ -32,6 +34,7 @@ _MIN_OVERRIDE_PROBABILITY = 0.80
 _SPEAKER_ID = re.compile(r"[a-z][a-z0-9_]{0,31}")
 _RESERVED_IDS = {NATIVE_SPEAKER, UNCONFIGURED_ECHO, SILENT, "origin", "clarify"}
 _VOICE_CONTEXT: ContextVar[str | None] = ContextVar("voice_delivery_context", default=None)
+_RECENT_SPEECH_LIMIT = 600
 
 
 class VoiceDeliveryError(ValueError):
@@ -136,8 +139,17 @@ def voice_delivery_context(
     origin: str, transcript: str, history: Sequence[Mapping[str, str]] = (),
 ) -> Iterator[dict[str, str]]:
     """Keep the authenticated origin and relevant utterances for this CLI turn."""
-    recent = [{"role": message["role"], "content": message["content"][:600]} for message in history[-2:]]
+    latest_exchange = history[-2:]
+    recent = []
+    for message in latest_exchange:
+        role = message["role"]
+        text = redact_sensitive_text(message["content"])
+        # The closing question or options usually ground the next spoken reply.
+        excerpt = text[-_RECENT_SPEECH_LIMIT:] if role == "assistant" else text[:_RECENT_SPEECH_LIMIT]
+        recent.append({"role": role, "content": excerpt})
     context: dict = {"origin": origin, "request": transcript[:6000], "recent": recent}
+    if len(history) > 2 or any(len(message["content"]) > _RECENT_SPEECH_LIMIT for message in latest_exchange):
+        context["recent_truncated"] = True
     defaults = None
     try:
         speaker = _speakers().get(origin)
@@ -158,6 +170,22 @@ def voice_delivery_context(
 def export_voice_delivery_context() -> str | None:
     """Serialize turn context for the two tools that can save a voice destination."""
     return _VOICE_CONTEXT.get()
+
+
+def current_voice_reflection_context() -> dict:
+    """Project the scoped voice input without device identity or delivery settings."""
+    context = _metadata_dict(_VOICE_CONTEXT.get())
+    origin = context.get("origin")
+    evidence = {}
+    if origin == NATIVE_SPEAKER:
+        evidence["device"] = "native_wake"
+    elif origin == UNCONFIGURED_ECHO or context.get("speaker_name"):
+        evidence["device"] = "echo_satellite"
+    if context.get("recent"):
+        evidence["recent_exchange"] = context["recent"]
+    if context.get("recent_truncated"):
+        evidence["recent_exchange_truncated"] = True
+    return evidence
 
 
 def current_echo_guidance() -> str:

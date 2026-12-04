@@ -443,6 +443,28 @@ CRITICAL EVALUATION:
 
 Reflection evaluates answer quality as well as tool execution. Missing or truncated evidence limits what it can conclude.
 
+### Voice evidence in Reflections
+
+Reflections uses the saved Voice source and, when captured, the recording path
+(native wake listener or Echo satellite) and bounded text excerpts from the
+latest prior spoken exchange. The excerpts are redacted for credentials and
+marked when shortened or when earlier exchanges were omitted. For a long
+Jarvis reply the excerpt keeps the ending, where a follow-up question or options
+often appear. Device names, addresses, delivery settings, and audio are
+excluded. An older Voice row can lack the device type or prior exchange. An
+Echo can send recent exchanges after a fresh wake as well as after reopening
+the mic for a follow-up.
+
+The judge uses that evidence to resolve short follow-ups and to distinguish
+clear requests from background speech or uncertain intent. It checks clear
+requests for factual accuracy and completion, allowing concise spoken answers
+that convey what the user asked for. A judgment of background speech or
+uncertain intent settles without a routing insight. If an older JSON response
+omits the voice verdict, an explicit procedural verdict can still produce an
+insight. A pending Voice row that matches a standalone voice dismissal settles
+without a model call. The Echo bridge handles new dismissals before creating
+an experience.
+
 ### Content Quality Evaluation
 
 Content-evaluation fields include:
@@ -932,7 +954,8 @@ curl -X POST "http://localhost:5003/api/maintenance/reflect?batch_size=5"
 ./bin/run-intelligence-maintenance.py --reflect
 ```
 
-There is no built-in automatic reflection gate that screens trivial requests before processing. Discard unwanted entries from the pending queue before starting a batch.
+Discard unwanted entries from the pending queue before starting a batch. The
+automatic check for standalone voice dismissals does not screen other trivial requests.
 
 ---
 

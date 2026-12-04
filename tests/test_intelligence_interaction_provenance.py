@@ -1,7 +1,8 @@
-"""Queue provenance keeps only the bounded original request and explicit source."""
+"""Test saved request provenance and bounded voice evidence for Reflections."""
 
 import asyncio
 import json
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ sys.path.insert(0, str(ROOT / "orchestrator"))
 import intelligence_hooks  # noqa: E402
 from intelligence import IntelligenceLayer  # noqa: E402
 from orchestrator_v2 import Orchestrator  # noqa: E402
+from voice_delivery import voice_delivery_context  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -156,6 +158,140 @@ def test_clean_query_and_source_saved_without_new_routing_or_prior_context_captu
         orch._log_conversation.assert_called_once()
         assert orch._log_conversation.call_args.args[0] == "Which one?"
         assert result["experience_id"] > 0
+    finally:
+        intel.conn.close()
+
+
+@pytest.mark.parametrize(('origin', 'device', 'label'), [
+    ('native', 'native_wake', 'Native wake listener'),
+    ('private_echo_id', 'echo_satellite', 'Echo satellite'),
+    ('unconfigured_echo', 'echo_satellite', 'Echo satellite'),
+])
+def test_voice_experience_saves_only_a_redacted_recent_exchange(tmp_path, monkeypatch, origin, device, label):
+    monkeypatch.setenv('JARVIS_OVERRIDE_JARVIS_ECHO_SPEAKERS', json.dumps({
+        'private_echo_id': {'name': 'PRIVATE_ECHO_NAME', 'address': '192.0.2.7',
+                            'key_file': '/test/key', 'location': 'PRIVATE_ECHO_LOCATION'},
+    }))
+    intel = IntelligenceLayer(str(tmp_path / 'intel.db'), load_runtime_config=False)
+    intel._get_persistable_embedding = lambda *_args, **_kwargs: np.array([1.0, 0.5])
+    orch = make_orchestrator()
+    secret = 'sk-' + 'a' * 30
+    prior_question = 'Should I compare the first option or the second one?'
+    opening = 'OMITTED_ASSISTANT_OPENING ' + 'x' * 650
+    long_reply = f'{opening} {secret}. {prior_question}'
+    expected_reply = f'{opening} sk-[redacted]. {prior_question}'[-600:]
+    history = [
+        {'role': 'user', 'content': 'OLDER_REQUEST'},
+        {'role': 'assistant', 'content': 'OLDER_ANSWER'},
+        {'role': 'user', 'content': 'Compare designs. ' + secret},
+        {'role': 'assistant', 'content': long_reply},
+    ]
+    try:
+        with patch.object(intelligence_hooks, '_get_intel', return_value=intel):
+            with voice_delivery_context(origin, 'The second one.', history):
+                result = orch.process('The second one.', request_source='voice', conversation_history=history)
+        row = intel.conn.execute('SELECT query, raw_data FROM experiences').fetchone()
+        assert row['query'] == 'The second one.'
+        voice = json.loads(row['raw_data'])['context']['interaction']['voice']
+        assert voice == {
+            'device': device,
+            'recent_exchange': [
+                {'role': 'user', 'content': 'Compare designs. sk-[redacted]'},
+                {'role': 'assistant', 'content': expected_reply},
+            ],
+            'recent_exchange_truncated': True,
+        }
+        with patch.object(intel, '_think_deeply', new=AsyncMock(return_value={
+            'voice_intent': 'clear_request', 'is_procedural': False,
+        })) as reflect:
+            asyncio.run(intel.reflect_on_experience(result['experience_id']))
+        prompt = reflect.call_args.args[0]
+        assert f'**Request Source**: Voice ({label})' in prompt
+        assert '**Prior spoken exchange** (transcript excerpts):' in prompt
+        assert expected_reply in prompt and '[excerpt]' in prompt
+        assert 'VOICE EVALUATION:' in prompt and '"voice_intent"' in prompt
+        assert 'The second one.' in prompt and prior_question in prompt
+        assert 'An excerpt may contain enough context' in prompt
+        for omitted in (secret, 'OLDER_REQUEST', 'OLDER_ANSWER', '192.0.2.7',
+                        'private_echo_id', 'PRIVATE_ECHO_NAME', 'PRIVATE_ECHO_LOCATION', '/test/key',
+                        'OMITTED_ASSISTANT_OPENING'):
+            assert omitted not in row['raw_data'] and omitted not in prompt
+    finally:
+        intel.conn.close()
+
+
+@pytest.mark.parametrize(('source', 'intent', 'procedural', 'stores'), [
+    ('voice', 'no_request', True, False),
+    ('voice', ' Uncertain ', True, False),
+    ('voice', None, True, True),
+    ('voice', None, False, False),
+    ('voice', 'clear_request', True, True),
+    ('unknown', None, True, True),
+])
+def test_reflection_accepts_legacy_provider_json_and_respects_voice_verdicts(
+    tmp_path, source, intent, procedural, stores,
+):
+    intel = IntelligenceLayer(str(tmp_path / 'intel.db'), load_runtime_config=False)
+    intel._get_persistable_embedding = lambda *_args, **_kwargs: np.array([1.0, 0.5])
+    query = 'What time is it?'
+    reply = {
+        'is_procedural': procedural,
+        'knowledge_type': 'procedural',
+        'preferred_tool': 'get_time',
+        'applies_to': 'Requests for the current time',
+        'generalizability': 'high',
+        'confidence': 0.9,
+        'insight_summary': 'Use get_time for requests for the current time.',
+    }
+    if intent is not None:
+        reply['voice_intent'] = intent
+    provider = Mock()
+    provider.chat_with_tools.return_value = (json.dumps(reply), None, {}, None)
+    try:
+        asyncio.run(intel.record_experience(query, ['get_time'], {'success': True}, context={
+            'interaction': {'version': 1, 'source': source, 'user_query': query},
+        }))
+        with (patch('config_loader.load_config'),
+              patch('intelligence.get_active_config_mode', return_value='local'),
+              patch('llm_provider.create_configured_provider', return_value=('ollama', 'test', provider)),
+              patch('model_prompt_overrides.load_model_prompt_override', return_value={})):
+            result = asyncio.run(intel.process_reflection_queue_detailed())
+        assert result['processed'] == 1
+        assert result['remaining'] == 0
+        assert intel.conn.execute('SELECT COUNT(*) FROM insights').fetchone()[0] == int(stores)
+        provider.chat_with_tools.assert_called_once()
+        prompt = provider.chat_with_tools.call_args.kwargs['messages'][0]['content']
+        samples = [json.loads(sample) for sample in re.findall(r'```json\n(.*?)\n```', prompt, re.S)[1:]]
+        if source == 'voice':
+            assert '**Request Source**: Voice (Unknown device)' in prompt
+            assert '(transcript excerpts): [Not captured]' in prompt
+            assert 'Missing history is not evidence' in prompt
+            assert [sample['voice_intent'] for sample in samples] == [
+                'clear_request', 'clear_request', 'clear_request', 'uncertain', 'no_request',
+            ]
+        else:
+            assert 'VOICE EVALUATION:' not in prompt
+            assert all('voice_intent' not in sample for sample in samples)
+    finally:
+        intel.conn.close()
+
+
+@pytest.mark.parametrize('source', ['voice', 'web'])
+@pytest.mark.parametrize('query', ['Hey, I did not call you.', 'Nevermind.', 'Hey Jarvis, never mind…'])
+def test_queued_explicit_voice_dismissal_settles_without_a_judge_call(tmp_path, source, query):
+    intel = IntelligenceLayer(str(tmp_path / 'intel.db'), load_runtime_config=False)
+    intel._get_persistable_embedding = lambda *_args, **_kwargs: np.array([1.0, 0.5])
+    try:
+        exp_id = asyncio.run(intel.record_experience(query, [], {'success': True}, context={
+            'interaction': {'version': 1, 'source': source, 'user_query': query},
+        }))
+        with patch.object(intel, '_think_deeply', new=AsyncMock(return_value={'is_procedural': False})) as judge:
+            result = asyncio.run(intel.process_reflection_queue_detailed())
+        assert result['processed'] == 1
+        assert result['remaining'] == 0
+        assert judge.await_count == int(source == 'web')
+        assert intel.conn.execute('SELECT query FROM experiences where id = ?', (exp_id,)).fetchone()[0] == query
+        assert intel.conn.execute('SELECT COUNT(*) FROM insights').fetchone()[0] == 0
     finally:
         intel.conn.close()
 

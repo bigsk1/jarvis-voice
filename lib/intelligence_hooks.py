@@ -31,6 +31,7 @@ from typing import Any
 sys.path.insert(0, os.path.dirname(__file__))
 from reflection_review import ReflectionBusy
 from security_utils import MAX_TRANSCRIPT_LENGTH, redact_sensitive_data, redact_sensitive_text
+from voice_delivery import current_voice_reflection_context
 
 logger = logging.getLogger(__name__)
 _INTELLIGENCE_EXCLUDED_TOOLS = {"tool_search"}
@@ -130,7 +131,7 @@ def _get_intel(mode: str | None = None):
 # ============================================
 
 def build_interaction_context(user_query: str, *, source: str = "unknown") -> dict[str, Any]:
-    """Keep only the bounded original request and explicit queue provenance."""
+    """Keep the original request, explicit source, and bounded voice evidence."""
     interaction = {
         "version": 1,
         "source": source if source in {"web", "voice", "cli", "api", "scheduled"} else "unknown",
@@ -138,6 +139,8 @@ def build_interaction_context(user_query: str, *, source: str = "unknown") -> di
     }
     if len(user_query) > MAX_TRANSCRIPT_LENGTH:
         interaction["user_query_truncated"] = True
+    if source == "voice" and (voice := current_voice_reflection_context()):
+        interaction["voice"] = voice
     return interaction
 
 
