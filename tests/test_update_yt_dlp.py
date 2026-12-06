@@ -88,7 +88,8 @@ if sys.argv[1:] == ['lock']:
 if sys.argv[1:3] == ['pip', 'install']:
     for requirement in sys.argv:
         if requirement.startswith('yt-dlp[default]=='):
-            state.write_text(requirement.split('==', 1)[1])
+            year, month, day = requirement.split('==', 1)[1].split('.')
+            state.write_text(f'{{year}}.{{int(month):02}}.{{int(day):02}}')
         if requirement.startswith('yt-dlp-ejs=='):
             ejs_state.write_text(requirement.split('==', 1)[1])
     raise SystemExit(0)
@@ -127,6 +128,7 @@ def test_updates_minimums_and_lock_and_installs_exact_versions(tmp_path: Path):
     commands = command_log.read_text(encoding="utf-8")
     assert commands.splitlines()[:2] == ['lock --upgrade-package yt-dlp', 'lock']
     assert f"pip install --python {venv / 'bin' / 'python'} yt-dlp[default]==2026.7.4 yt-dlp-ejs==0.8.0" in commands
+    assert 'Jarvis venv: yt-dlp 2026.07.04' in result.stdout
     assert 'Jarvis venv: yt-dlp-ejs 0.8.0' in result.stdout
     assert " sync " not in f" {commands} "
     assert " --exact " not in f" {commands} "
@@ -252,5 +254,5 @@ def test_smoke_failure_distinguishes_installed_packages_from_youtube_access(tmp_
         env=env, capture_output=True, text=True, check=False,
     )
     assert result.returncode == 1
-    assert 'Installed and verified: yt-dlp 2026.7.4; yt-dlp-ejs 0.8.0.' in result.stdout
+    assert 'Installed and verified: yt-dlp 2026.07.04; yt-dlp-ejs 0.8.0.' in result.stdout
     assert 'HTTP 429' in result.stderr

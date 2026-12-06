@@ -30,6 +30,7 @@ from ytdlp_runtime import runtime_args, subprocess_environment  # noqa: E402
 _MINIMUM = re.compile(
     rb'(?m)((?:^[ \t]*|["\'])yt-dlp\[default\]>=)[0-9]+(?:\.[0-9]+)+(?=["\'\s,;]|$)'
 )
+_RELEASE_VERSION = re.compile(r'[0-9]+(?:\.[0-9]+)*')
 
 
 class UpdateError(RuntimeError):
@@ -94,6 +95,15 @@ def _installed_version(python_path: Path, *, cwd: Path, package_name: str = 'yt-
         return None
     version = result.stdout.strip()
     return version or None
+
+
+def _matches_locked_version(installed: str | None, locked: str) -> bool:
+    if installed == locked:
+        return True
+    if installed is None or not all(_RELEASE_VERSION.fullmatch(v) for v in (installed, locked)):
+        return False
+    # uv strips leading zeros from release segments, while package metadata can retain them.
+    return [int(part) for part in installed.split('.')] == [int(part) for part in locked.split('.')]
 
 
 def _update_lock_and_minimums(uv_path: str, repo_root: Path, env: dict[str, str]) -> tuple[str, str]:
@@ -278,12 +288,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         installed_version = _installed_version(python_path, cwd=repo_root)
         installed_ejs = _installed_version(python_path, cwd=repo_root, package_name='yt-dlp-ejs')
-        if installed_version != resolved_version:
+        if not _matches_locked_version(installed_version, resolved_version):
             raise UpdateError(
                 f"Version verification failed: lock has {resolved_version}, "
                 f"Jarvis venv reports {installed_version or 'not installed'}"
             )
-        if installed_ejs != resolved_ejs:
+        if not _matches_locked_version(installed_ejs, resolved_ejs):
             raise UpdateError(
                 f'EJS verification failed: lock has {resolved_ejs}, '
                 f'Jarvis venv reports {installed_ejs or "not installed"}'
