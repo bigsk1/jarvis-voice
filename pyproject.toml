@@ -36,7 +36,7 @@ dependencies = [
     "ctranslate2==4.6.0",
     "faster-whisper==1.2.0",
     "fast-flights==3.0.2",
-    "filelock==4.2.6",
+    "filelock==4.3.0",
     "cryptography==50.0.2",
     "flatbuffers==25.2.10",
     "fsspec==2026.6.0",
