@@ -31,7 +31,7 @@ _REQUEST_KEYS = frozenset({
     "summary", "timezone", "rule_id", "scope_type", "scope_value", "send_notifications",
     "source_sheet_name", "destination_spreadsheet_id", "insert_sheet_index", "shortcut_target_id",
     "preserve_context", "source_range", "paste_type", "destination_calendar_id", "send_updates",
-    "page_id", "after", "raw", "include_validation", "priority",
+    "page_id", "after", "raw", "include_validation", "priority", "only_if_no_attendees",
 })
 _REQUEST_ID_LISTS = frozenset({"message_ids", "thread_ids", "add_label_ids", "remove_label_ids", "recurrence", "targets"})
 _LINK = re.compile(r"https?://[^\s<>\"'\[\]]+")
@@ -40,11 +40,36 @@ _HANDLE = re.compile(
     r"Calendar|Event|Task|Task List|Sheet|Permission|Rule)?\s*ID|resource\s*Name|next\s*Page\s*Token)"
     r"\s*[:=]\s*[`\"']?([A-Za-z0-9_@./:+=-]{1,512})(?![A-Za-z0-9_@./:+=-])"
 )
+_GMAIL_SEARCH_ID = re.compile(
+    r"(?m)^(?:  [0-9]+\. (?=Message)|     (?=Thread))(Message ID|Thread ID): ([A-Za-z0-9_-]{1,512})$"
+)
+_GMAIL_SEARCH_PAGE = re.compile(
+    r"(?m)^📄 PAGINATION: To get the next page, call search_gmail_messages again "
+    r"with page_token='([^'\s]{1,512})'\s*\Z"
+)
 
 
 def normalize_labeled_ids(text: str) -> str:
     """Strip sentence periods only from explicitly labeled IDs, not cursors."""
     return _HANDLE.sub(lambda match: match[0].rstrip(".") if match[1].lower().endswith("id") else match[0], text)
+
+
+def _workspace_references(tool_name: str, text: str) -> list[dict[str, str]]:
+    if tool_name == "search_gmail_messages":
+        # Headers and snippets can contain ID-like text. Use only Gmail's
+        # generated result lines and the final pagination footer.
+        page = _GMAIL_SEARCH_PAGE.search(text)
+        references = [
+            {"label": match[1], "id": match[2]}
+            for match in islice(_GMAIL_SEARCH_ID.finditer(text), 29 if page else 30)
+            if match[2] != "unknown"
+        ]
+        if page:
+            references.append({"label": "Next page token", "id": page[1]})
+        return references
+    return [{"label": match[1].strip(),
+             "id": match[2].rstrip(".") if match[1].lower().endswith("id") else match[2]}
+            for match in islice(_HANDLE.finditer(text), 30)]
 
 
 def _bounded(value: Any, depth: int = 0) -> Any:
@@ -326,7 +351,12 @@ def normalize_workspace_result(tool_name: str, result: dict, arguments: dict | N
         # longer has exact provider character positions, so omit its cursors.
         content_page = None
     text = without_image_bytes(text)
-    text = normalize_labeled_ids(text)
+    if tool_name == "search_gmail_messages":
+        # Keep the original preview text and avoid a second, compacted copy.
+        if structured == {"result": text}:
+            structured = None
+    else:
+        text = normalize_labeled_ids(text)
     if isinstance(structured, str):
         structured = normalize_labeled_ids(structured)
     head = text.lstrip()
@@ -346,8 +376,7 @@ def normalize_workspace_result(tool_name: str, result: dict, arguments: dict | N
         "response_text": text[:16000], "response_truncated": len(text) > 16000,
         "links": workspace_links(text, content_links_untrusted=tool_name not in _RECEIPT_LINK_TOOLS, auth_required=auth_required),
         "content_links_untrusted": tool_name not in _RECEIPT_LINK_TOOLS,
-        "references": [{"label": m[1].strip(), "id": m[2].rstrip(".") if m[1].lower().endswith("id") else m[2]}
-                       for m in islice(_HANDLE.finditer(text), 30)],
+        "references": _workspace_references(tool_name, text),
         "external_content_trust": "untrusted",
     }
     if request_counts:

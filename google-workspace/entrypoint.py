@@ -373,21 +373,6 @@ def configure_server(FastMCP, Middleware, token):
 
 
 
-def configure_account_independent_tools(SecureFastMCP, FastMCP):
-    """Avoid the pinned server's blanket account injection for its pure helper."""
-    original_call = SecureFastMCP.call_tool
-
-    async def call_tool(self, name, arguments, *args, **kwargs):
-        if name == "generate_trigger_code":
-            # This function does not use Google credentials and does not accept
-            # an owner parameter. Keep base validation and MCP middleware intact.
-            cleaned = {key: value for key, value in (arguments or {}).items()
-                       if key != "user_google_email"}
-            return await FastMCP.call_tool(self, name, cleaned, *args, **kwargs)
-        return await original_call(self, name, arguments, *args, **kwargs)
-
-    SecureFastMCP.call_tool = call_tool
-
 def main():
     from fastmcp import FastMCP
     from starlette.middleware import Middleware
@@ -399,7 +384,6 @@ def main():
     logging.getLogger("uvicorn.access").disabled = True
     configure_server(FastMCP, Middleware, token)
     from core.server import SecureFastMCP
-    configure_account_independent_tools(SecureFastMCP, FastMCP)
     configure_background_execution(SecureFastMCP)
     runpy.run_path(str(Path(__file__).with_name("main.py")), run_name="__main__")
 

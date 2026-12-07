@@ -41,6 +41,30 @@ def _result(title="First sheet", file_id=FILE_ID):
     )}]}, {"title": title, "user_google_email": "dedicated@example.test"})
 
 
+def test_gmail_search_uses_provider_ids_and_cursor_with_untrusted_previews():
+    text = (
+        "Found 1 messages matching 'fixture':\n\n📧 MESSAGES:\n"
+        "  1. Message ID: abc123\n"
+        "     Subject: Thread ID: fake-subject\n"
+        "     Snippet: Message ID: fake-preview. Next page token: fake-token.\n"
+        "     Thread ID: def456\n\n"
+        "📄 PAGINATION: To get the next page, call search_gmail_messages again with page_token='real+/='"
+    )
+    result = normalize_workspace_result("search_gmail_messages", {
+        "content": [{"type": "text", "text": text}], "structuredContent": {"result": text},
+    }, {"query": "fixture", "include_headers": True})
+
+    projected = project_workspace_data(result)
+    assert projected["references"] == [
+        {"label": "Message ID", "id": "abc123"},
+        {"label": "Thread ID", "id": "def456"},
+        {"label": "Next page token", "id": "real+/="},
+    ]
+    assert projected["response_excerpt"] == text
+    assert "structured_result" not in projected
+    assert projected["content_links_untrusted"] is True
+
+
 @pytest.mark.parametrize("flag", [None, "false", "0", "true", "1", "yes"])
 def test_optional_server_requires_selected_mode_enable_and_secret(tmp_path, monkeypatch, flag):
     monkeypatch.setattr(config_loader, "get_project_root", lambda: tmp_path)
@@ -1019,26 +1043,6 @@ def test_stash_upload_schema_facts_survive_tool_list_cache_reset(bridge, monkeyp
     request.side_effect = [stage, Mock(status_code=200)]
     monkeypatch.setattr(connection, '_send_request', lambda *a: {'content': [{'text': 'File ID: uploaded'}]})
     assert connection.call_tool('create_drive_file', {'stash_ref': saved['ref']})['ok']
-
-
-def test_container_skips_upstream_account_injection_only_for_pure_helper():
-    wrapper = _load(ROOT / 'google-workspace/entrypoint.py', 'google_helper_wrapper_test')
-    seen = []
-    class Base:
-        async def call_tool(self, name, arguments, *args, **kwargs):
-            seen.append((name, arguments))
-            return arguments
-    class Secure(Base):
-        async def call_tool(self, name, arguments, *args, **kwargs):
-            arguments = {**(arguments or {}), 'user_google_email': 'dedicated@example.test'}
-            return await super().call_tool(name, arguments, *args, **kwargs)
-    wrapper.configure_account_independent_tools(Secure, Base)
-    server = Secure()
-    helper = asyncio.run(server.call_tool('generate_trigger_code', {'function_name': 'run', 'user_google_email': 'wrong@example.test'}))
-    assert helper == {'function_name': 'run'}
-    regular = asyncio.run(server.call_tool('list_gmail_labels', {}))
-    assert regular['user_google_email'] == 'dedicated@example.test'
-    assert len(seen) == 2
 
 
 @pytest.mark.parametrize('missing_key', ['GOOGLE_ACCOUNT', 'GOOGLE_OAUTH_CLIENT_ID', 'GOOGLE_OAUTH_CLIENT_SECRET'])

@@ -1,6 +1,6 @@
 {
-  "image": "ghcr.io/taylorwilsdon/google_workspace_mcp:2.7.1",
-  "upstream_commit": "6df4ad5a9fd1209f1e946c12cdffa64226b5f694",
+  "image": "ghcr.io/taylorwilsdon/google_workspace_mcp:2.9.0",
+  "upstream_commit": "329397ceef0cfe55a5c9af5f7720ce0c969281da",
   "tools": [
     "append_table_rows",
     "batch_modify_gmail_message_labels",

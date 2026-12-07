@@ -601,8 +601,9 @@ def test_image_guidance_uses_stash_analysis_instead_of_claiming_automatic_vision
 
 def test_current_catalog_keeps_calendar_and_slide_replacements():
     fixture = json.loads((ROOT / "tests/fixtures/google_workspace_tool_names.json").read_text())
-    assert fixture['image'].endswith(':2.7.1')
-    assert fixture['upstream_commit'] == '6df4ad5a9fd1209f1e946c12cdffa64226b5f694'
+    dockerfile = (ROOT / "google-workspace/Dockerfile").read_text()
+    assert f"FROM {fixture['image']}@sha256:" in dockerfile
+    assert f"reviewed source: {fixture['upstream_commit']}." in dockerfile
     assert len(fixture['tools']) == len(set(fixture['tools'])) == 110
     assert 'render_page_to_image' in fixture['tools']
     assert 'get_presentation' in fixture['tools']

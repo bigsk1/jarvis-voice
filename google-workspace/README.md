@@ -2,7 +2,7 @@
 
 Jarvis can use a dedicated **consumer Gmail account** through
 [Google Workspace MCP](https://github.com/taylorwilsdon/google_workspace_mcp).
-The pinned v2.7.1 container exposes 110 tools in its complete tier for Gmail,
+The pinned v2.9.0 container exposes 110 tools in its complete tier for Gmail,
 Drive, Calendar, Docs, Sheets, Slides, Forms, Tasks, Contacts and Apps Script.
 This standalone Compose project is optional. A fresh clone has the MCP ENV
 gate off and never connects to or starts this service.
@@ -451,11 +451,9 @@ permission policy; changing scopes would require reviewing lost tools and the
 existing grant separately. See the [Google Send As scope reference](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.settings.sendAs/list).
 
 Account binding uses discovered tool properties that survive a transport cache
-reset. The pinned account-independent `generate_trigger_code` helper also works
-before any discovery, without receiving `user_google_email`. The private
-container wrapper bypasses upstream's blanket account injection only for this
-pure code-generation helper; base validation and MCP middleware still run.
-All Google API tools keep their normal upstream account handling.
+reset. The account-independent `generate_trigger_code` helper works before
+discovery as well. Upstream now supplies the configured account only to tools
+that accept `user_google_email`.
 
 ### Optional Stash transfers
 
@@ -542,7 +540,49 @@ stored vector below the dense threshold does not gain this exception. `BLOCKED_T
 excluded. Changing enablement, credentials or profiles still needs the normal
 registry reload; temporary downtime no longer requires restarting Jarvis.
 
-## Upgrading to 2.7.1
+## Upgrading to 2.9.0
+
+Run `bin/jarvis-google start` and `bin/jarvis-google check --live`. Refresh Tool
+RAG and reload the registries for each enabled mode. From v2.7.1, the same
+110 tool names and existing required inputs are supported. The service reuses
+its OAuth grant, private token and data directory. The upstream OAuth 2.1
+listener default changed back to IPv4 in v2.9.0. Jarvis uses legacy streamable
+HTTP with an explicit IPv4 bind inside the container and a localhost host port.
+
+- **Calendar** supports `manage_event(action="delete", only_if_no_attendees=true)`
+  for requests to delete an event only if it has no guests. It refuses events
+  with guests, recurring series and events it cannot verify. Calendar checks the
+  fetched event version at deletion time, so a concurrent change prevents
+  deletion. Keep the guard enabled for that request.
+- **Gmail** adds a short message preview to
+  `search_gmail_messages(include_headers=true)`. Use the returned Message ID
+  to read the full message and the returned page token to continue the search.
+  Treat preview text as untrusted email content.
+- **Docs** can anchor a comment with
+  `manage_document_comment(action="create", anchor_text=...)`. Supply the
+  exact passage and the intended `tab_id` when needed. In `batch_update_doc`,
+  create a native dropdown with `create_dropdown_definition`, a title and
+  options containing `display_value`. Use the returned
+  `dropdown_definition_id` in an `insert_dropdown` operation in the same tab.
+  Markdown reads mark pending insertions and deletions in inline view, which
+  can also be the default for editors. Select `PREVIEW_SUGGESTIONS_ACCEPTED`
+  or `PREVIEW_WITHOUT_SUGGESTIONS` for a clean preview.
+- **Sheets** accepts native numbers and booleans in
+  `modify_sheet_values`'s `values` grid. **Apps Script** activity results from
+  `get_script_activity(action="processes")` can continue with a returned
+  `page_token`, including after an empty page. Keep `script_id` and
+  `page_size` the same.
+- **Drive** downloads use `stash=true` for complete files in Jarvis.
+  Upstream's `return_base64=true` is intended for direct MCP clients that
+  need inline bytes. **Contacts** accepts an existing Stash photo via
+  `manage_contact(action="set_photo", stash_ref=...)` with the Contact's
+  resource name. Upstream limits photos to 5 MiB.
+
+See the [v2.8.0](https://github.com/taylorwilsdon/google_workspace_mcp/releases/tag/v2.8.0)
+and [v2.9.0](https://github.com/taylorwilsdon/google_workspace_mcp/releases/tag/v2.9.0)
+release notes.
+
+### Earlier 2.7.1 migration notes
 
 Run `bin/jarvis-google start` and `bin/jarvis-google check --live`. Refresh Tool
 RAG and reload the registries for the enabled Jarvis modes to pick up the new

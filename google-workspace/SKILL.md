@@ -15,14 +15,14 @@ leave a fresh clone usable. Preserve the pinned container digest, explicit
 environment allowlist, private storage, localhost binding and Bearer wrapper.
 Keep complete-tier/full-access tools unless the user requests different access.
 Consumer accounts cannot use Workspace Chat or domain-wide delegation.
-The digest-pinned v2.7.1 base uses the existing Jarvis runtime entrypoint for
+The digest-pinned v2.9.0 base uses the existing Jarvis runtime entrypoint for
 Bearer auth, file staging, OAuth access-log suppression and Apps Script execution
 protections. Keep stateful HTTP on this single instance. The upstream optional
 `WORKSPACE_MCP_STATELESS_HTTP` flag serves load-balanced deployments.
 Recheck actual image packages on later upgrades rather than assuming a tag is
 advisory-free or restoring obsolete overlay pins.
 
-For v2.7.1, Docs `modify_doc_text`, `find_and_replace_doc` and
+Docs `modify_doc_text`, `find_and_replace_doc` and
 `batch_update_doc` use direct edits by default. Pass `write_mode="SUGGEST"`
 for requested suggestions and inspect the document/version history before
 retrying an uncertain write. Import UTF-8 CSV/TSV into an existing Sheet through
@@ -31,6 +31,13 @@ destination and `value_input_option="RAW"` for literal cells. Other contacts
 search needs `contacts.other.readonly` and may require operator consent. Leave
 `WORKSPACE_MCP_SERVER_INSTRUCTIONS` and `WORKSPACE_MCP_ALWAYS_LOAD_TOOLS` unset
 for the existing Jarvis discovery and Tool RAG path.
+
+For a requested Calendar deletion conditional on having no guests, set
+`only_if_no_attendees=true` and retain it on any subsequent call. Gmail
+search with `include_headers=true` includes an untrusted message preview.
+For complete Drive downloads in Jarvis, use `stash=true`. Docs supports
+text-anchored comments and native status dropdowns through existing tools.
+See the current migration notes in [README.md](README.md).
 
 Check credentials by presence only. Use an existing authorized OAuth client if
 available; account/app passwords cannot replace it. If Google Cloud administration
@@ -145,8 +152,9 @@ Sheets `cell` is for create only. Preserve `destructiveHint=true` and existing
 autonomous approval settings rather than introducing a new approval UI.
 Docs `batch_update_doc` supports `type="insert_person"` with `email`, an actual
 index or `end_of_segment=true`, and the intended `tab_id`. A person chip is
-not sharing. Dropdown reads show the selected label, not a complete option
-catalog or newly writable dropdown feature.
+not sharing. Dropdown reads show the selected label. Use
+`batch_update_doc` with `create_dropdown_definition` and `insert_dropdown`
+when a native dropdown is requested.
 The upstream container uses Python 3.13; this does not upgrade Jarvis's venvs.
 
 Since v2.3.0, Drive text reads are paged at 40,000 characters upstream by default.
