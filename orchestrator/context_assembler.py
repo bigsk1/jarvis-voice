@@ -40,10 +40,18 @@ except ModuleNotFoundError as exc:
         raise
     from lib.serpapi_walmart_context import WALMART_TOOLS, project_walmart_data
 
+try:
+    from weather_context import WEATHER_CONTEXT_MAX_CHARS, project_weather_data
+except ModuleNotFoundError as exc:
+    if exc.name != "weather_context":
+        raise
+    from lib.weather_context import WEATHER_CONTEXT_MAX_CHARS, project_weather_data
+
 _RESULT_PROJECTORS = {
     **dict.fromkeys(WALMART_TOOLS, project_walmart_data),
     **dict.fromkeys(TRADER_JOES_TOOLS, project_trader_joes_data),
     "serpapi_airbnb_search": project_airbnb_data,
+    "weather": project_weather_data,
 }
 
 try:
@@ -1192,7 +1200,14 @@ class ContextAssembler:
             if result.get("error"):
                 envelope["error"] = self.truncate_preview_text(result["error"], 200)
             overhead = len(json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))) + 100
-            data = _RESULT_PROJECTORS[tool_name](result.get("data"), max_chars=max(256, available - overhead))
+            budget = max(256, available - overhead)
+            if tool_name == "weather":
+                # A complete dated row can fit in a small continuation if we
+                # reserve only the JSON wrapper that will actually be sent.
+                empty_wrapper = {"result": {**envelope, "data": {}}, "result_truncated": False}
+                overhead = len(json.dumps(empty_wrapper, ensure_ascii=False, separators=(",", ":"))) - 2
+                budget = available - overhead
+            data = _RESULT_PROJECTORS[tool_name](result.get("data"), max_chars=budget)
             truncated = bool(data.get("context_truncated"))
             rendered = json.dumps({"result": {**envelope, "data": data}, "result_truncated": truncated},
                                   ensure_ascii=False, separators=(",", ":"))
@@ -1382,6 +1397,8 @@ class ContextAssembler:
             return 6000  # A bounded shortlist with complete article URLs and digest handles.
         if lowered == "serpapi_extract":
             return 10000  # Retain article evidence with complete source and feed URLs.
+        if lowered == "weather":
+            return WEATHER_CONTEXT_MAX_CHARS
         if lowered in _RESULT_PROJECTORS:
             return 10000  # Up to ten exact identities with price and date context.
         if lowered == "source_library":

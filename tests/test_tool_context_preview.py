@@ -14,6 +14,58 @@ sys.path.insert(0, str(PROJECT_ROOT / "orchestrator"))
 from orchestrator_v2 import Orchestrator  # noqa: E402
 
 
+def _weather_result(days=10):
+    hours = ("03 AM", "06 AM", "09 AM", "12 PM", "03 PM", "06 PM", "09 PM", "12 AM")
+    weekdays = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed")
+    return {
+        "ok": True,
+        "speech": "It's currently 48 degrees and overcast in Newport, Oregon.",
+        "data": {
+            "location": "Newport, Oregon",
+            "requested_location": "Newport, OR",
+            "resolved_location": "Newport, Oregon",
+            "location_region": "Oregon",
+            "location_country": "United States",
+            "location_country_code": "US",
+            "location_geocoder": "Open-Meteo",
+            "latitude": 44.6368,
+            "longitude": -124.0535,
+            "temperature": 48,
+            "feels_like": 46,
+            "humidity": 91,
+            "condition": "overcast",
+            "wind_speed": 8,
+            "wind_unit": "mph",
+            "provider": "OpenWeatherMap",
+            "provider_requested": "openweathermap",
+            "current_weather_provider": "OpenWeatherMap",
+            "provider_location_used": "Newport, US",
+            "fallback_used": False,
+            "forecast_provider": "OpenWeatherMap",
+            "daily_forecast_provider": "Open-Meteo",
+            "daily_forecast_location": "Newport, Oregon",
+            "forecast_days": days,
+            "forecast": [
+                {"time": hour, "temp": 46 + index, "condition": "overcast clouds", "humidity": 91 - index}
+                for index, hour in enumerate(hours)
+            ],
+            "daily_forecast": [
+                {
+                    "date": f"2026-12-{7 + index:02d}",
+                    "day": day,
+                    "high": 52 + index,
+                    "low": 40 + index,
+                    "condition": "mainly clear" if index == 0 else "rain showers",
+                    "precip_probability": 0 if index == 0 else 15 + index,
+                    "wind_max": 0 if index == 0 else 12 + index,
+                    "weather_code": 1 if index == 0 else 80,
+                }
+                for index, day in enumerate(weekdays[:days])
+            ],
+        },
+    }
+
+
 class ToolContextPreviewTests(unittest.TestCase):
     def setUp(self):
         self.orch = Orchestrator.__new__(Orchestrator)
@@ -2200,6 +2252,104 @@ class ToolContextPreviewTests(unittest.TestCase):
         self.assertIn("Arguments Meta: arguments_truncated=true", context)
         self.assertIn("complete arguments were sent to the tool", context)
         self.assertIn("does not indicate partial execution", context)
+
+    def test_weather_forecast_reaches_answer_model_with_all_requested_days(self):
+        self.orch.timezone = ZoneInfo("America/Los_Angeles")
+        for days in (2, 5, 7, 10):
+            with self.subTest(days=days):
+                result = _weather_result(days)
+                original = json.dumps(result)
+                preview, total, shown, truncated = self.orch._build_llm_result_context_preview("weather", result)
+                data = json.loads(preview)["data"]
+                expected_daily = [
+                    {key: value for key, value in row.items() if key != "weather_code"}
+                    for row in result["data"]["daily_forecast"]
+                ]
+                self.assertFalse(truncated)
+                self.assertEqual(data["daily_forecast"], expected_daily)
+                self.assertEqual(data["forecast"], result["data"]["forecast"])
+                self.assertEqual(data["forecast_days"], days)
+                self.assertEqual(data["location"], "Newport, Oregon")
+                self.assertEqual(data["temperature"], 48)
+                self.assertEqual(data["current_weather_provider"], "OpenWeatherMap")
+                self.assertEqual(data["daily_forecast_provider"], "Open-Meteo")
+                self.assertEqual(shown, len(preview))
+                self.assertLessEqual(shown, 2500)
+                if days == 10:
+                    self.assertGreater(total, 2500)
+
+                context = self.orch._build_turn_context("Give me the forecast", [{
+                    "tool": "weather", "arguments": {"location": "Newport, OR", "forecast": True, "days": days},
+                    "result": result,
+                }])
+                body = context.split("\n   Result: ", 1)[1].splitlines()[0]
+                self.assertEqual(json.loads(body), {"ok": True, "data": data})
+                self.assertEqual(json.dumps(result), original)
+
+    def test_weather_native_continuation_keeps_daily_rows_under_smaller_budget(self):
+        result = _weather_result()
+        original = json.dumps(result)
+        arguments = {"location": "Newport, OR", "forecast": True, "days": 10}
+        assembler = self.orch._get_context_assembler()
+        message, metadata = assembler.build_provider_tool_result_message(
+            tool_name="weather", arguments=arguments, result=result, max_chars=6000,
+        )
+        full_payload = json.loads(message.split("\nResult:\n", 1)[1])
+        full_data = full_payload["result"]["data"]
+        self.assertFalse(metadata["result_truncated"])
+        self.assertFalse(full_payload["result_truncated"])
+        self.assertEqual(len(full_data["daily_forecast"]), 10)
+        self.assertEqual(len(full_data["forecast"]), 8)
+
+        for budget in (800, 1200):
+            with self.subTest(budget=budget):
+                message, metadata = assembler.build_provider_tool_result_message(
+                    tool_name="weather", arguments=arguments, result=result, max_chars=budget,
+                )
+                body = message.split("\nResult:\n", 1)[1]
+                payload = json.loads(body)
+                data = payload["result"]["data"]
+                retained_days = data["daily_forecast"]
+                self.assertLessEqual(len(message), budget)
+                self.assertEqual(metadata["result_chars_shown"], len(body))
+                self.assertTrue(metadata["result_truncated"])
+                self.assertTrue(payload["result_truncated"])
+                self.assertTrue(data["context_truncated"])
+                self.assertEqual(data["location"], "Newport, Oregon")
+                self.assertTrue(retained_days)
+                self.assertEqual(retained_days, full_data["daily_forecast"][:len(retained_days)])
+                if len(retained_days) < len(full_data["daily_forecast"]):
+                    self.assertFalse(data.get("forecast"))
+                    self.assertEqual(data["forecast_omitted"], 8)
+                    self.assertEqual(data["daily_forecast_omitted"], 10 - len(retained_days))
+                if budget == 1200:
+                    self.assertEqual(data["temperature"], 48)
+                    self.assertEqual(data["condition"], "overcast")
+                    self.assertEqual(data["daily_forecast_provider"], "Open-Meteo")
+        self.assertEqual(json.dumps(result), original)
+
+    def test_weather_fallback_synthesis_keeps_all_dates_and_current_conditions(self):
+        result = _weather_result()
+        preview, _, _, _ = self.orch._build_llm_result_context_preview("weather", result)
+        context = self.orch._extract_useful_data({"weather": result["data"]})
+        weather = json.loads(context.split("=== weather ===\n", 1)[1])
+        self.assertEqual(weather, json.loads(preview)["data"])
+
+    def test_weather_preview_distinguishes_daily_provider_failure_from_truncation(self):
+        result = _weather_result(days=0)
+        data = result["data"]
+        data.pop("daily_forecast")
+        data.pop("daily_forecast_provider")
+        data.pop("daily_forecast_location")
+        data["daily_forecast_error"] = "Open-Meteo request timed out"
+        preview, _, _, truncated = self.orch._build_llm_result_context_preview("weather", result)
+        projected = json.loads(preview)["data"]
+
+        self.assertFalse(truncated)
+        self.assertEqual(projected["forecast_days"], 0)
+        self.assertEqual(projected["daily_forecast_error"], data["daily_forecast_error"])
+        self.assertNotIn("daily_forecast", projected)
+        self.assertEqual(projected["forecast"], data["forecast"])
 
     def test_provider_result_marks_truncated_arguments(self):
         assembler = self.orch._get_context_assembler()

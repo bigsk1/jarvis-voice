@@ -256,6 +256,10 @@ resolve the same pair, and evaluator calls disable provider-native search.
   Tripadvisor, Google Local and Local Services, Search Index, Google News Light,
   Google Trends and Trending Now, SerpApi Google Images Light and YouTube search,
   and weather forecasts.
+- The model receives compact dated weather rows from the same forecast that
+  powers the card. The preview keeps daily highs, lows, conditions, precipitation
+  and wind when available. If a smaller context budget forces omissions, it
+  keeps daily rows ahead of hourly rows and reports how many rows were omitted.
 - Google Images Light uses a dedicated remote-results gallery. It remains
   separate from generated-media catalogs and treats all image URLs and metadata
   as untrusted. Assistant Markdown images are independently constrained to the
