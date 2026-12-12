@@ -12,7 +12,9 @@
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
-PID_FILE="$PROJECT_ROOT/logs/jarvis-api.pid"
+# shellcheck source=bin/services-common.sh
+source "$SCRIPT_DIR/services-common.sh" || exit 1
+PID_FILE="$PIDDIR/jarvis-api.pid"
 PORT=8880
 
 # Colors
@@ -48,41 +50,61 @@ for arg in "$@"; do
             echo "  --local     Run in local mode (Ollama)"
             echo "  --stop      Stop the running server"
             echo "  --status    Check server status"
-            echo "  --restart   Restart the server"
+            echo "  --restart   Keep the running mode unless --local or JARVIS_MODE is set"
             echo "  --help      Show this help message"
             exit 0
             ;;
     esac
 done
 
-# Function to get running PID
+# A PID file and a port are both hints. Only this checkout's API is ours.
+# Return 2 when a different server owns the port so startup can fail early.
 get_running_pid() {
-    # First check PID file
-    if [ -f "$PID_FILE" ]; then
-        local pid=$(cat "$PID_FILE")
-        if kill -0 "$pid" 2>/dev/null; then
+    local pid result=1
+    if [[ "${JARVIS_DEPLOYMENT:-}" != docker ]] && running_service_pid jarvis-api; then
+        return 0
+    fi
+    while read -r pid; do
+        result=2
+        if [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != 1 ]] && service_process_matches jarvis-api "$pid"; then
             echo "$pid"
             return 0
         fi
+    done < <(lsof -nP -t -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null)
+    return "$result"
+}
+
+clear_api_pid() {
+    if [[ "${JARVIS_DEPLOYMENT:-}" != docker ]]; then
+        rm -f "$PID_FILE"
     fi
-    
-    # Fallback: check by port
-    local pid=$(lsof -ti :$PORT 2>/dev/null | head -1)
-    if [ -n "$pid" ]; then
-        echo "$pid"
-        return 0
+}
+
+# Keep the native startup check, sync and PID publication exclusive. The
+# long-running API and its waiting launcher must not keep this lock.
+lock_api() {
+    exec 9>>"$PIDDIR/jarvis-api.lock" || return 1
+    flock -n -E 75 9
+}
+
+require_available_api() {
+    local pid
+    if pid=$(get_running_pid); then
+        echo "jarvis-api already running (PID: $pid). Use --restart to restart." >&2
+        return 1
+    elif [[ $? == 2 || -n "$(ss -H -ltn "sport = :$PORT" 2>/dev/null)" ]]; then
+        # ss can see listening sockets even when lsof cannot see their owners.
+        echo "Port $PORT is in use by another server. Leaving it running." >&2
+        return 1
     fi
-    
-    return 1
 }
 
 # Function to stop server
 stop_server() {
-    local pid=$(get_running_pid)
-    
-    if [ -z "$pid" ]; then
+    local pid
+    if ! pid=$(get_running_pid); then
         echo -e "${YELLOW}⚠️  No jarvis-api server running on port $PORT${NC}"
-        rm -f "$PID_FILE" 2>/dev/null
+        clear_api_pid
         return 0
     fi
     
@@ -90,28 +112,28 @@ stop_server() {
     kill "$pid" 2>/dev/null
     
     # Wait up to 5 seconds for graceful shutdown
-    for i in {1..5}; do
-        if ! kill -0 "$pid" 2>/dev/null; then
+    for _ in {1..5}; do
+        if ! service_process_matches jarvis-api "$pid"; then
             echo -e "${GREEN}✅ Server stopped${NC}"
-            rm -f "$PID_FILE" 2>/dev/null
+            clear_api_pid
             return 0
         fi
         sleep 1
     done
     
-    # Force kill if still running
-    echo -e "${YELLOW}⚠️  Forcing shutdown...${NC}"
-    kill -9 "$pid" 2>/dev/null
-    rm -f "$PID_FILE" 2>/dev/null
-    echo -e "${GREEN}✅ Server stopped (forced)${NC}"
+    if service_process_matches jarvis-api "$pid"; then
+        echo -e "${YELLOW}⚠️  Forcing shutdown...${NC}"
+        kill -9 "$pid" 2>/dev/null || return 1
+    fi
+    clear_api_pid
+    echo -e "${GREEN}✅ Server stopped${NC}"
     return 0
 }
 
 # Function to check status
 check_status() {
-    local pid=$(get_running_pid)
-    
-    if [ -z "$pid" ]; then
+    local pid
+    if ! pid=$(get_running_pid); then
         echo -e "${YELLOW}⚫ jarvis-api is NOT running${NC}"
         return 1
     fi
@@ -131,28 +153,45 @@ check_status() {
     return 0
 }
 
-# Handle actions
-case $ACTION in
-    stop)
-        stop_server
-        exit $?
-        ;;
-    status)
-        check_status
-        exit $?
-        ;;
-    restart)
-        echo -e "${BLUE}🔄 Restarting jarvis-api...${NC}"
-        stop_server
-        sleep 2
-        # Fall through to start
-        ;;
-esac
+if [[ "$ACTION" == status ]]; then
+    check_status
+    exit $?
+fi
+
+if [[ "${JARVIS_DEPLOYMENT:-}" != docker ]]; then
+    mkdir -p "$PIDDIR" || exit 1
+    lock_api || {
+        status=$?
+        if [[ $status == 75 ]]; then echo "Another API start or stop is in progress." >&2; fi
+        exit "$status"
+    }
+fi
+
+if [[ "$ACTION" == stop ]]; then
+    stop_server
+    exit $?
+fi
+
+# The verified server inherits its startup mode, even before /api/health
+# responds. Match only the two supported values, without printing its environment.
+if [[ "$ACTION" == restart && -z "$MODE_EXPLICIT" && -z "${JARVIS_MODE:-}" ]] &&
+    existing_pid=$(get_running_pid); then
+    for mode in cloud local; do
+        if grep -zFxq "JARVIS_MODE=$mode" "/proc/$existing_pid/environ" 2>/dev/null; then
+            MODE_EXPLICIT=$mode
+            break
+        fi
+    done
+    if [[ -z "$MODE_EXPLICIT" ]]; then
+        echo "Could not determine the API startup mode. Leaving it running." >&2
+        exit 1
+    fi
+fi
 
 if [ -n "$MODE_EXPLICIT" ]; then
-    MODE="$($PROJECT_ROOT/bin/resolve-jarvis-mode "$MODE_EXPLICIT")" || exit $?
+    MODE="$("$PROJECT_ROOT/bin/resolve-jarvis-mode" "$MODE_EXPLICIT")" || exit $?
 else
-    MODE="$($PROJECT_ROOT/bin/resolve-jarvis-mode)" || exit $?
+    MODE="$("$PROJECT_ROOT/bin/resolve-jarvis-mode")" || exit $?
 fi
 
 ENV_FILE="$PROJECT_ROOT/config/$MODE.env"
@@ -165,15 +204,12 @@ source "$ENV_FILE"
 export JARVIS_MODE="$MODE"
 export JARVIS_API_MODE="$MODE"
 
-# Check if already running (for start action)
-if [ "$ACTION" == "start" ]; then
-    existing_pid=$(get_running_pid)
-    if [ -n "$existing_pid" ]; then
-        echo -e "${YELLOW}⚠️  jarvis-api already running (PID: $existing_pid)${NC}"
-        echo -e "   Use ${BLUE}--stop${NC} to stop it first, or ${BLUE}--restart${NC} to restart"
-        exit 1
-    fi
+# Resolve and check the target config before stopping a working API.
+if [[ "$ACTION" == restart ]]; then
+    echo -e "${BLUE}🔄 Restarting jarvis-api in $MODE mode...${NC}"
+    stop_server || exit 1
 fi
+require_available_api || exit 1
 
 # === START SERVER ===
 
@@ -188,6 +224,7 @@ if [ -z "$VIRTUAL_ENV" ]; then
     echo -e "${YELLOW}   Attempting to activate jarvis-venv...${NC}"
     
     if [ -d "$HOME/jarvis-venv" ]; then
+        # shellcheck disable=SC1091
         source "$HOME/jarvis-venv/bin/activate"
         echo -e "${GREEN}✅ Virtual environment activated${NC}"
     else
@@ -203,7 +240,7 @@ fi
 if ! python3 -c "import uvicorn" 2>/dev/null; then
     echo -e "${RED}❌ uvicorn not installed${NC}"
     echo -e "${YELLOW}   Installing FastAPI and uvicorn...${NC}"
-    pip install fastapi uvicorn[standard] >/dev/null 2>&1
+    pip install fastapi 'uvicorn[standard]' >/dev/null 2>&1
     echo -e "${GREEN}✅ Dependencies installed${NC}"
 fi
 
@@ -274,6 +311,8 @@ else
 fi
 echo ""
 
+# A listener outside this launcher's lock may have appeared during sync.
+require_available_api || exit 1
 echo -e "${GREEN}📡 Starting API server...${NC}"
 echo -e "   Mode: ${BLUE}$MODE${NC}"
 echo -e "   Port: ${BLUE}$PORT${NC}"
@@ -294,18 +333,24 @@ echo -e "${YELLOW}Press Ctrl+C to stop (or use: jarvis-api --stop)${NC}"
 echo ""
 
 # Run server and save PID (skip in Docker — API runs in its own container)
-cd "$PROJECT_ROOT/api"
-python3 server.py &
+cd "$PROJECT_ROOT/api" || exit 1
+python3 server.py 9>&- &
 SERVER_PID=$!
 
 if [ "${JARVIS_DEPLOYMENT:-}" != "docker" ]; then
-    echo $SERVER_PID > "$PID_FILE"
+    wait_for_service_process jarvis-api "$SERVER_PID" || exit 1
+    if ! echo "$SERVER_PID" > "$PID_FILE"; then
+        kill "$SERVER_PID" 2>/dev/null
+        exit 1
+    fi
+    exec 9>&-
 fi
 
-# Wait for server
-wait $SERVER_PID
-
-# Cleanup PID file on exit
-if [ "${JARVIS_DEPLOYMENT:-}" != "docker" ]; then
-    rm -f "$PID_FILE" 2>/dev/null
+wait "$SERVER_PID"
+result=$?
+# A concurrent stop/restart owns cleanup. Never erase a replacement's PID.
+if [[ "${JARVIS_DEPLOYMENT:-}" != docker ]] && lock_api &&
+    [[ "$(read_service_pid jarvis-api)" == "$SERVER_PID" ]]; then
+    clear_api_pid
 fi
+exit "$result"

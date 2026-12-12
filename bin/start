@@ -62,11 +62,17 @@ case "$ACTION" in
     *) require_arg=(--require-config) ;;
 esac
 if [ -n "$MODE_EXPLICIT" ]; then
-    MODE="$($PROJECT_ROOT/bin/resolve-jarvis-mode "$MODE_EXPLICIT" "${require_arg[@]}")"
+    MODE="$("$PROJECT_ROOT/bin/resolve-jarvis-mode" "$MODE_EXPLICIT" "${require_arg[@]}")"
 else
-    MODE="$($PROJECT_ROOT/bin/resolve-jarvis-mode "${require_arg[@]}")"
+    MODE="$("$PROJECT_ROOT/bin/resolve-jarvis-mode" "${require_arg[@]}")"
 fi
 ACTION="${ACTION:-all}"
+case "$ACTION" in
+    all|--no-api|services|--list|-l)
+        # shellcheck source=bin/services-common.sh
+        source "$SCRIPT_DIR/services-common.sh"
+        ;;
+esac
 
 # Colors
 GREEN='\033[0;32m'
@@ -250,7 +256,7 @@ PY
 }
 
 is_session_running() {
-    tmux has-session -t "$1" 2>/dev/null
+    tmux has-session -t "=$1" 2>/dev/null
 }
 
 reported_mode() {
@@ -270,7 +276,7 @@ verify_running_mode() {
     local actual
     actual=$(reported_mode "$name")
     if [ "$actual" = "$MODE" ]; then
-        success "${SESSIONS[$name]} already running in $MODE mode"
+        success "${SESSIONS[$name]} ${2:-already running} in $MODE mode"
         return 0
     fi
     if [ -z "$actual" ] || [ "$actual" = "not set" ]; then
@@ -294,15 +300,29 @@ start_service() {
     local session=${SESSIONS[$name]}
     local cmd=${COMMANDS[$name]}
     
-    if is_session_running "$session"; then
+    if [ "$name" = services ]; then
+        local running
+        running=$(check_services_pids)
+        if (( running == ${#SERVICE_SCRIPTS[@]} )); then
+            verify_running_mode "$name"
+            return $?
+        fi
+        if (( running > 0 )); then
+            verify_running_mode "$name" "has $running/${#SERVICE_SCRIPTS[@]} daemons running" || return 1
+        fi
+        # A completed launcher may still be sitting at tmux's close prompt.
+        # Reuse its session without replacing that pane or disrupting an active sync.
+        if is_session_running "$session"; then
+            log "Checking missing daemons in $session..."
+            tmux new-window -d -t "=$session:" -n "$name" \
+                "source $VENV_PATH/bin/activate && cd $PROJECT_ROOT && JARVIS_MODE=$MODE $cmd"
+            return $?
+        fi
+    elif is_session_running "$session"; then
         verify_running_mode "$name"
         return $?
     fi
-    if [ "$name" = "services" ] && [ "$(check_services_pids)" -gt 0 ]; then
-        verify_running_mode "$name"
-        return $?
-    fi
-    
+
     log "Starting $session..."
     
     # Create tmux session with venv activation
@@ -325,7 +345,7 @@ wait_for_health() {
     
     log "Waiting for $name to be ready (max ${max_wait}s)..."
     
-    while [ $waited -lt $max_wait ]; do
+    while [ "$waited" -lt "$max_wait" ]; do
         if [ "$(reported_mode "$name")" = "$MODE" ]; then
             success "$name is ready!"
             return 0
@@ -345,28 +365,45 @@ wait_for_health() {
 stop_all() {
     log "Stopping all Jarvis sessions..."
 
-    # Stop an in-progress dashboard launch before it can create more sessions.
-    for session in "${CONTROL_SESSIONS[@]}"; do
+    # Closing our own pane sends SIGHUP and breaks writes to its terminal.
+    # Let shutdown finish even if another window is still syncing.
+    local session caller
+    if [[ -n "${TMUX_PANE:-}" ]]; then
+        caller=$(tmux display-message -p -t "$TMUX_PANE" '#{session_name}' 2>/dev/null || true)
+        for session in "${CONTROL_SESSIONS[@]}" "${SESSIONS[@]}"; do
+            if [[ "$session" == "$caller" ]]; then
+                trap '' HUP
+                exec </dev/null >/dev/null 2>&1
+                break
+            fi
+        done
+    fi
+
+    # Cancel dashboard launches and the services pane before waiting on the
+    # services lock. Otherwise a slow startup sync can block the entire stop.
+    for session in "${CONTROL_SESSIONS[@]}" "${SESSIONS[services]}"; do
         if is_session_running "$session"; then
-            tmux kill-session -t "$session" 2>/dev/null && success "Stopped $session" || true
+            if tmux kill-session -t "=$session" 2>/dev/null; then
+                success "Stopped $session"
+            fi
         fi
     done
     
     # Stop background service daemons first (they run via nohup, not just tmux)
-    local running_daemons=$(check_services_pids)
-    if [ "$running_daemons" -gt 0 ]; then
-        "$PROJECT_ROOT/bin/jarvis-services" --stop 2>/dev/null || true
-    fi
-    
+    # Also disarm cron if every PID is already dead.
+    "$PROJECT_ROOT/bin/jarvis-services" --stop || warn "Could not stop background services"
+
     # Stop optional callback work and the worker while Web can still record status.
     stop_browser_use
     stop_task_worker
     # Stop all tmux sessions
     for name in "${!SESSIONS[@]}"; do
-        [[ "$name" = task-worker || "$name" = browser-use ]] && continue
-        local session=${SESSIONS[$name]}
+        [[ "$name" = services || "$name" = task-worker || "$name" = browser-use ]] && continue
+        session=${SESSIONS[$name]}
         if is_session_running "$session"; then
-            tmux kill-session -t "$session" 2>/dev/null && success "Stopped $session" || true
+            if tmux kill-session -t "=$session" 2>/dev/null; then
+                success "Stopped $session"
+            fi
         fi
     done
     
@@ -376,27 +413,10 @@ stop_all() {
 stop_workflows() {
     local session=${SESSIONS[workflows]}
     if is_session_running "$session"; then
-        tmux kill-session -t "$session" && success "Stopped $session"
+        tmux kill-session -t "=$session" && success "Stopped $session"
     else
         log "$session is not running"
     fi
-}
-
-check_services_pids() {
-    # Check if background service daemons are running via PID files
-    local running=0
-    local piddir="$PROJECT_ROOT/logs"
-    
-    for pidfile in follow_up_daemon.pid self_healing_daemon.pid reminder_scheduler.pid scheduled_task_runner.pid ntfy_notifications.pid; do
-        if [ -f "$piddir/$pidfile" ]; then
-            local pid=$(cat "$piddir/$pidfile")
-            if kill -0 "$pid" 2>/dev/null; then
-                running=$((running + 1))
-            fi
-        fi
-    done
-    
-    echo $running
 }
 
 list_sessions() {
@@ -440,13 +460,14 @@ list_sessions() {
             printf "  %-18s %b  %b\n" "$session" "$status" "$health"
             continue
         elif [ "$name" == "services" ]; then
-            local running_daemons=$(check_services_pids)
-            if [ "$running_daemons" -eq 5 ]; then
+            local running_daemons total=${#SERVICE_SCRIPTS[@]}
+            running_daemons=$(check_services_pids)
+            if [ "$running_daemons" -eq "$total" ]; then
                 status="${GREEN}RUNNING${NC}"
-                health="${GREEN}✓ 5/5 daemons${NC}"
+                health="${GREEN}✓ $total/$total daemons${NC}"
             elif [ "$running_daemons" -gt 0 ]; then
                 status="${YELLOW}PARTIAL${NC}"
-                health="${YELLOW}$running_daemons/5 daemons${NC}"
+                health="${YELLOW}$running_daemons/$total daemons${NC}"
             else
                 status="${RED}STOPPED${NC}"
                 health=""

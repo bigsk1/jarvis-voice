@@ -86,7 +86,7 @@ or speech provider is functioning.
 
 In the native setup, the self-healing daemon monitors supported sibling daemons
 and selected services. The optional five-minute cron watchdog restarts
-self-healing when a stale PID file indicates an unexpected exit. An intentional
+self-healing when a PID file from the current boot indicates an unexpected exit. An intentional
 stop removes the PID files so the watchdog does not immediately undo it.
 
 The API has its own lifecycle and is notify-only in sibling monitoring; do not

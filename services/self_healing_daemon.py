@@ -11,25 +11,27 @@ Check intervals:
 - Service grace period: 90 seconds (avoids false alarms during reboots)
 """
 
-import sys
+import fcntl
 import os
-import time
 import sqlite3
 import subprocess
-import requests
-from pathlib import Path
+import sys
+import time
 from datetime import datetime
-from typing import List, Dict, Any, Optional
+from functools import cache
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import requests
 
 # Add lib to path
 sys.path.insert(0, str(Path(__file__).parent.parent / 'lib'))
-from config_loader import load_config, get_config_value, get_active_config_mode
+from config_loader import get_active_config_mode, get_config_value, load_config
 from internal_api import get_internal_api_base_url, get_internal_api_headers
 from memory_db import MemoryDB
 from service_logger import ServiceLogger
 from tts_normalizer import normalize_tts_text
 from tts_style_tags import configured_speech_tag_options
-
 
 # Maximum tool calls per check (safety limit)
 MAX_CHECKS_PER_LOOP = 10
@@ -146,89 +148,81 @@ REQUEST_TIMEOUT = 10  # seconds
 # PID-Based Daemon Monitoring Functions
 # ============================================================================
 
-def check_daemon_running(pid_file: Path, expected_script: str) -> Optional[bool]:
-    """
-    Check if daemon is running by PID file AND verify it's the right process.
-    
-    Returns:
-        True: Daemon is running and verified
-        False: Daemon is not running or PID mismatch
-        None: Can't determine (file doesn't exist, etc.)
-    """
-    if not pid_file.exists():
-        return None  # PID file doesn't exist - daemon never started or was cleaned up
-    
-    try:
-        pid = int(pid_file.read_text().strip())
-    except (ValueError, IOError):
-        return None  # Can't read PID file
-    
-    # Check if PID exists (signal 0 = just check, don't kill)
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False  # Process doesn't exist
-    except PermissionError:
-        # Process exists but we can't signal it (shouldn't happen for our own daemons)
-        pass
-    
-    # Verify it's actually our script (not a reused PID)
-    try:
-        cmdline_path = Path(f"/proc/{pid}/cmdline")
-        if cmdline_path.exists():
-            cmdline = cmdline_path.read_text()
-            # cmdline uses null bytes as separators
-            if expected_script in cmdline:
-                return True
-            else:
-                # PID exists but it's a different process (PID was reused)
-                return False
-    except (IOError, PermissionError):
-        pass
-    
-    # Fallback: assume running if we got this far
-    return True
+@cache
+def _boot_time() -> int:
+    """Use the same Linux boot boundary as bin/watchdog-services.sh."""
+    with Path("/proc/stat").open() as stats:
+        for line in stats:
+            if line.startswith("btime "):
+                return int(line.split()[1])
+    raise OSError("No boot time in /proc/stat")
 
 
-def restart_daemon(daemon_name: str, script_path: Path, pid_file: Path, project_root: Path) -> bool:
-    """
-    Restart a sibling daemon using nohup.
-    
-    Returns True if restart command was sent successfully.
-    """
+def _process_matches(pid: int, expected: Path) -> bool:
+    # Both launchers pass the absolute worker path. The API instead runs
+    # python3 server.py from its own directory and is notify-only.
+    proc = Path("/proc") / str(pid)
     try:
-        # Remove stale PID file
-        if pid_file.exists():
-            pid_file.unlink()
-        
-        # Find the log file path
-        log_file = project_root / "logs" / f"{daemon_name}.log"
-        
-        # Get the Python interpreter from our venv
-        python_path = sys.executable
-        
-        # Start the daemon with unbuffered output (-u flag)
-        # This ensures print() statements are written immediately to the log file
-        env = os.environ.copy()
-        env['PYTHONUNBUFFERED'] = '1'
-        
-        # Start the daemon
-        process = subprocess.Popen(
-            [python_path, '-u', str(script_path)],
-            stdout=open(log_file, 'a'),
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,  # Detach from our process group
-            cwd=str(project_root),
-            env=env,
-        )
-        
-        # Write new PID file
-        pid_file.write_text(str(process.pid))
-        
-        return True
-    except Exception as e:
-        print(f"    ⚠️  Failed to restart {daemon_name}: {e}", file=sys.stderr)
+        args = (proc / "cmdline").read_bytes().split(b"\0")
+        if not Path(os.fsdecode(args[0])).name.startswith("python"):
+            return False
+        index = 2 if args[1:2] == [b"-u"] else 1
+        if len(args) <= index or not args[index] or args[index].startswith(b"-"):
+            return False
+        script = Path(os.fsdecode(args[index]))
+        if not script.is_absolute():
+            script = proc / "cwd" / script
+        return script.samefile(expected)
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+def check_daemon_running(pid_file: Path, expected_script: str) -> bool | None:
+    """Return True for a live match, False for a crash and None for unmanaged records."""
+    try:
+        with pid_file.open() as record:
+            modified = os.fstat(record.fileno()).st_mtime
+            pid = int(record.read().strip())
+        if pid <= 1:
+            return None
+        folder = "api" if expected_script == "server.py" else "services"
+        if _process_matches(pid, pid_file.parent.parent / folder / expected_script):
+            return True
+        # A clock step can make a live daemon's record predate the boot boundary.
+        # Use this boundary only to classify a missing or mismatched process.
+        return False if modified >= _boot_time() else None
+    except (ValueError, OSError):
+        return None
+
+
+def restart_daemon(
+    daemon_name: str, script_path: Path, pid_file: Path, project_root: Path,
+) -> bool | None:
+    """Restart a lost sibling, or defer silently if the launcher is handling it."""
+    try:
+        with (project_root / "logs/services.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return None
+            # A manual repair or stop may have finished during the grace period.
+            if check_daemon_running(pid_file, script_path.name) is not False:
+                return None
+            log_file = project_root / "logs" / f"{daemon_name}.log"
+            with log_file.open("a") as output:
+                process = subprocess.Popen(
+                    [sys.executable, "-u", str(script_path)],
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    start_new_session=True,
+                    cwd=project_root,
+                    env={**os.environ, "PYTHONUNBUFFERED": "1"},
+                )
+            pid_file.write_text(str(process.pid))
+            return True
+    except OSError as exc:
+        print(f"    ⚠️  Failed to restart {daemon_name}: {exc}", file=sys.stderr)
         return False
 
 
@@ -644,7 +638,7 @@ def main():
                                 "service": service_name
                             }, success=True)
                             service_alert_sent[service_name] = False
-                        elif prev_status == False:
+                        elif prev_status is False:
                             # Recovered within grace period
                             print(f"[{time_str}] ✅ SERVICE ACTIVE: {service_name}")
                     
@@ -706,7 +700,7 @@ def main():
                     if is_running is None:
                         # PID file doesn't exist - daemon may not have started yet
                         # Don't alert on first check
-                        if prev_status is not None and prev_status == True:
+                        if prev_status is True:
                             # Was running before, now PID file gone
                             is_running = False
                         else:
@@ -726,7 +720,7 @@ def main():
                                 "daemon": daemon_name
                             }, success=True)
                             daemon_alert_sent[daemon_name] = False
-                        elif prev_status == False:
+                        elif prev_status is False:
                             # Recovered within grace period
                             print(f"[{time_str}] ✅ DAEMON RUNNING: {daemon_name}")
                     
@@ -741,46 +735,30 @@ def main():
                             elapsed = (current_time - daemon_down_since[daemon_name]).total_seconds()
                             
                             if elapsed >= DAEMON_GRACE_PERIOD and not daemon_alert_sent.get(daemon_name):
-                                # Grace period exceeded - alert and attempt restart
-                                will_restart = config.get("restart", True) and not config.get("notify_only", False)
+                                will_restart = config["restart"] and not config["notify_only"]
+                                if will_restart:
+                                    restarted = restart_daemon(
+                                        daemon_name, config["script_path"], pid_file, project_root
+                                    )
+                                    if restarted is None:
+                                        continue
+
                                 print(f"[{time_str}] ❌ DAEMON DOWN: {daemon_name} (down for {int(elapsed)}s)")
-                                
-                                # Speak notification (with appropriate message based on restart intent)
                                 speak_daemon_down(daemon_name, project_root, mode, will_restart=will_restart)
-                                
-                                # Log
                                 logger.log_action("daemon_down", {
                                     "daemon": daemon_name,
                                     "down_since": daemon_down_since[daemon_name].isoformat(),
                                     "elapsed_seconds": int(elapsed),
                                     "will_restart": will_restart
                                 }, success=False)
-                                
                                 daemon_alert_sent[daemon_name] = True
-                                
-                                # Attempt self-healing restart (unless notify_only)
                                 if will_restart:
-                                    print("           🔄 Attempting restart...")
-                                    if restart_daemon(
-                                        daemon_name,
-                                        config["script_path"],
-                                        pid_file,
-                                        project_root
-                                    ):
-                                        print("           ✅ Restart command sent (new PID written)")
-                                        logger.log_action("daemon_restart", {
-                                            "daemon": daemon_name
-                                        }, success=True)
-                                        # Clear down tracking so we recheck
+                                    logger.log_action("daemon_restart", {
+                                        "daemon": daemon_name
+                                    }, success=restarted)
+                                    if restarted:
                                         del daemon_down_since[daemon_name]
-                                    else:
-                                        print("           ⚠️  Restart failed")
-                                        logger.log_action("daemon_restart", {
-                                            "daemon": daemon_name
-                                        }, success=False)
-                                else:
-                                    print("           ℹ️  Notify only - manual restart required")
-                    
+
                     daemon_last_status[daemon_name] = is_running
                 
                 # ============================================================

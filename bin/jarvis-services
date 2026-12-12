@@ -34,191 +34,46 @@ YELLOW='\033[1;33m'
 RED='\033[0;31m'
 NC='\033[0m' # No Color
 
-# PID file locations
-PIDDIR="$PROJECT_ROOT/logs"
-mkdir -p "$PIDDIR"
+# shellcheck source=bin/services-common.sh
+source "$SCRIPT_DIR/services-common.sh" || exit 1
 
-FOLLOW_UP_PID="$PIDDIR/follow_up_daemon.pid"
-SELF_HEALING_PID="$PIDDIR/self_healing_daemon.pid"
-REMINDER_PID="$PIDDIR/reminder_scheduler.pid"
-SCHEDULED_TASK_PID="$PIDDIR/scheduled_task_runner.pid"
-NTFY_PID="$PIDDIR/ntfy_notifications.pid"
-
-# Service scripts
-FOLLOW_UP_SCRIPT="$PROJECT_ROOT/services/follow_up_daemon.py"
-SELF_HEALING_SCRIPT="$PROJECT_ROOT/services/self_healing_daemon.py"
-REMINDER_SCRIPT="$PROJECT_ROOT/services/reminder_scheduler.py"
-SCHEDULED_TASK_SCRIPT="$PROJECT_ROOT/services/scheduled_task_runner.py"
-NTFY_SCRIPT="$PROJECT_ROOT/services/ntfy_notifications.py"
-
-# Stop services function
-stop_services() {
-    echo -e "${YELLOW}Stopping Jarvis background services...${NC}"
-    
-    stopped_count=0
-    
-    # Stop follow-up daemon
-    if [ -f "$FOLLOW_UP_PID" ]; then
-        PID=$(cat "$FOLLOW_UP_PID")
-        if kill -0 "$PID" 2>/dev/null; then
-            kill "$PID" 2>/dev/null
-            echo -e "${GREEN}✅ Stopped follow-up daemon (PID $PID)${NC}"
-            stopped_count=$((stopped_count + 1))
+if [ "$STATUS" = true ]; then
+    running=0
+    for script in "${SERVICE_SCRIPTS[@]}"; do
+        name=${script##*/}
+        name=${name%.py}
+        if pid=$(running_service_pid "$name"); then
+            echo "$name RUNNING (PID $pid)"
+            running=$((running + 1))
+        else
+            echo "$name STOPPED"
         fi
-        rm -f "$FOLLOW_UP_PID"
-    fi
-    
-    # Stop self-healing daemon
-    if [ -f "$SELF_HEALING_PID" ]; then
-        PID=$(cat "$SELF_HEALING_PID")
-        if kill -0 "$PID" 2>/dev/null; then
-            kill "$PID" 2>/dev/null
-            echo -e "${GREEN}✅ Stopped self-healing daemon (PID $PID)${NC}"
-            stopped_count=$((stopped_count + 1))
-        fi
-        rm -f "$SELF_HEALING_PID"
-    fi
-    
-    # Stop reminder scheduler
-    if [ -f "$REMINDER_PID" ]; then
-        PID=$(cat "$REMINDER_PID")
-        if kill -0 "$PID" 2>/dev/null; then
-            kill "$PID" 2>/dev/null
-            echo -e "${GREEN}✅ Stopped reminder scheduler (PID $PID)${NC}"
-            stopped_count=$((stopped_count + 1))
-        fi
-        rm -f "$REMINDER_PID"
-    fi
-
-    # Stop scheduled task runner
-    if [ -f "$SCHEDULED_TASK_PID" ]; then
-        PID=$(cat "$SCHEDULED_TASK_PID")
-        if kill -0 "$PID" 2>/dev/null; then
-            kill "$PID" 2>/dev/null
-            echo -e "${GREEN}✅ Stopped scheduled task runner (PID $PID)${NC}"
-            stopped_count=$((stopped_count + 1))
-        fi
-        rm -f "$SCHEDULED_TASK_PID"
-    fi
-    
-    if [ -f "$NTFY_PID" ]; then
-        PID=$(cat "$NTFY_PID")
-        if kill -0 "$PID" 2>/dev/null; then
-            kill "$PID" 2>/dev/null
-            echo -e "${GREEN}✅ Stopped phone notification worker (PID $PID)${NC}"
-            stopped_count=$((stopped_count + 1))
-        fi
-        rm -f "$NTFY_PID"
-    fi
-
-    if [ $stopped_count -eq 0 ]; then
-        echo -e "${YELLOW}No services were running${NC}"
-    else
-        echo -e "${GREEN}Stopped $stopped_count service(s)${NC}"
-    fi
-    
+    done
+    echo "$running of ${#SERVICE_SCRIPTS[@]} services running"
     exit 0
-}
-
-# Handle --stop flag
-if [ "$STOP" = true ]; then
-    stop_services
 fi
 
-# Status check function
-show_status() {
-    echo -e "${BLUE}╔═══════════════════════════════════════════════════════╗${NC}"
-    echo -e "${BLUE}║     Jarvis Background Services Status                 ║${NC}"
-    echo -e "${BLUE}╚═══════════════════════════════════════════════════════╝${NC}"
-    echo ""
-    
-    running_count=0
-    
-    # Check follow-up daemon
-    if [ -f "$FOLLOW_UP_PID" ]; then
-        PID=$(cat "$FOLLOW_UP_PID")
-        if kill -0 "$PID" 2>/dev/null; then
-            echo -e "  follow-up daemon     ${GREEN}RUNNING${NC}  (PID $PID)"
-            running_count=$((running_count + 1))
-        else
-            echo -e "  follow-up daemon     ${RED}STOPPED${NC}  (stale PID file)"
-        fi
-    else
-        echo -e "  follow-up daemon     ${RED}STOPPED${NC}"
-    fi
-    
-    # Check self-healing daemon
-    if [ -f "$SELF_HEALING_PID" ]; then
-        PID=$(cat "$SELF_HEALING_PID")
-        if kill -0 "$PID" 2>/dev/null; then
-            echo -e "  self-healing daemon  ${GREEN}RUNNING${NC}  (PID $PID)"
-            running_count=$((running_count + 1))
-        else
-            echo -e "  self-healing daemon  ${RED}STOPPED${NC}  (stale PID file)"
-        fi
-    else
-        echo -e "  self-healing daemon  ${RED}STOPPED${NC}"
-    fi
-    
-    # Check reminder scheduler
-    if [ -f "$REMINDER_PID" ]; then
-        PID=$(cat "$REMINDER_PID")
-        if kill -0 "$PID" 2>/dev/null; then
-            echo -e "  reminder scheduler   ${GREEN}RUNNING${NC}  (PID $PID)"
-            running_count=$((running_count + 1))
-        else
-            echo -e "  reminder scheduler   ${RED}STOPPED${NC}  (stale PID file)"
-        fi
-    else
-        echo -e "  reminder scheduler   ${RED}STOPPED${NC}"
-    fi
+# Serialize the whole startup, including sync, with cron and sibling recovery.
+lock_services -x || exit 1
 
-    # Check scheduled task runner
-    if [ -f "$SCHEDULED_TASK_PID" ]; then
-        PID=$(cat "$SCHEDULED_TASK_PID")
-        if kill -0 "$PID" 2>/dev/null; then
-            echo -e "  scheduled task run. ${GREEN}RUNNING${NC}  (PID $PID)"
-            running_count=$((running_count + 1))
-        else
-            echo -e "  scheduled task run. ${RED}STOPPED${NC}  (stale PID file)"
+if [ "$STOP" = true ]; then
+    # Disarm the supervisor first. Never signal an unrelated process on PID reuse.
+    for ((i = ${#SERVICE_SCRIPTS[@]} - 1; i >= 0; i--)); do
+        name=${SERVICE_SCRIPTS[i]##*/}
+        name=${name%.py}
+        if pid=$(running_service_pid "$name"); then
+            kill "$pid" 2>/dev/null || true
+            echo "Stopping $name (PID $pid)"
         fi
-    else
-        echo -e "  scheduled task run. ${RED}STOPPED${NC}"
-    fi
-    
-    echo ""
-    if [ -f "$NTFY_PID" ]; then
-        PID=$(cat "$NTFY_PID")
-        if kill -0 "$PID" 2>/dev/null; then
-            echo -e "  phone notifications ${GREEN}RUNNING${NC}  (PID $PID; delivery requires config)"
-            running_count=$((running_count + 1))
-        else
-            echo -e "  phone notifications ${RED}STOPPED${NC}  (stale PID file)"
-        fi
-    else
-        echo -e "  phone notifications ${RED}STOPPED${NC}"
-    fi
-    if [ $running_count -eq 5 ]; then
-        echo -e "${GREEN}All 5 services running${NC}"
-    elif [ $running_count -gt 0 ]; then
-        echo -e "${YELLOW}$running_count of 5 services running${NC}"
-    else
-        echo -e "${RED}No services running${NC}"
-    fi
-    echo ""
-    
+        rm -f "$PIDDIR/$name.pid"
+    done
     exit 0
-}
-
-# Handle --status flag
-if [ "$STATUS" = true ]; then
-    show_status
 fi
 
 if [ -n "$MODE_EXPLICIT" ]; then
-    MODE="$($PROJECT_ROOT/bin/resolve-jarvis-mode "$MODE_EXPLICIT")" || exit $?
+    MODE="$("$PROJECT_ROOT/bin/resolve-jarvis-mode" "$MODE_EXPLICIT")" || exit $?
 else
-    MODE="$($PROJECT_ROOT/bin/resolve-jarvis-mode)" || exit $?
+    MODE="$("$PROJECT_ROOT/bin/resolve-jarvis-mode")" || exit $?
 fi
 
 ENV_FILE="$PROJECT_ROOT/config/$MODE.env"
@@ -236,53 +91,17 @@ echo -e "${BLUE}║     Jarvis Background Services Daemon                 ║${N
 echo -e "${BLUE}╚═══════════════════════════════════════════════════════╝${NC}"
 echo ""
 
-# Check if services are already running
-already_running=false
-
-if [ -f "$FOLLOW_UP_PID" ]; then
-    PID=$(cat "$FOLLOW_UP_PID")
-    if kill -0 "$PID" 2>/dev/null; then
-        echo -e "${YELLOW}⚠️  Follow-up daemon already running (PID $PID)${NC}"
-        already_running=true
+running=$(check_services_pids)
+if (( running > 0 )); then
+    if [[ ! -f "$PIDDIR/services_mode" || "$(<"$PIDDIR/services_mode")" != "$MODE" ]]; then
+        echo "Existing services are not verified in $MODE mode. Stop them before switching modes." >&2
+        exit 1
     fi
-fi
-
-if [ -f "$SELF_HEALING_PID" ]; then
-    PID=$(cat "$SELF_HEALING_PID")
-    if kill -0 "$PID" 2>/dev/null; then
-        echo -e "${YELLOW}⚠️  Self-healing daemon already running (PID $PID)${NC}"
-        already_running=true
+    if (( running == ${#SERVICE_SCRIPTS[@]} )); then
+        echo "All $running services already running in $MODE mode"
+        exit 0
     fi
-fi
-
-if [ -f "$REMINDER_PID" ]; then
-    PID=$(cat "$REMINDER_PID")
-    if kill -0 "$PID" 2>/dev/null; then
-        echo -e "${YELLOW}⚠️  Reminder scheduler already running (PID $PID)${NC}"
-        already_running=true
-    fi
-fi
-
-if [ -f "$SCHEDULED_TASK_PID" ]; then
-    PID=$(cat "$SCHEDULED_TASK_PID")
-    if kill -0 "$PID" 2>/dev/null; then
-        echo -e "${YELLOW}⚠️  Scheduled task runner already running (PID $PID)${NC}"
-        already_running=true
-    fi
-fi
-
-if [ -f "$NTFY_PID" ]; then
-    PID=$(cat "$NTFY_PID")
-    if kill -0 "$PID" 2>/dev/null; then
-        echo -e "${YELLOW}⚠️  Phone notification worker already running (PID $PID)${NC}"
-        already_running=true
-    fi
-fi
-
-if [ "$already_running" = true ]; then
-    echo ""
-    echo -e "${YELLOW}Use './bin/jarvis-services --stop' to stop existing services${NC}"
-    exit 1
+    echo "Repairing partial $MODE services ($running/${#SERVICE_SCRIPTS[@]} running)"
 fi
 
 # Check if venv is activated
@@ -290,8 +109,10 @@ if [ -z "$VIRTUAL_ENV" ]; then
     echo -e "${YELLOW}⚠️  Python virtual environment not activated${NC}"
     echo -e "${YELLOW}   Attempting to activate jarvis-venv...${NC}"
     
-    if [ -d "$HOME/jarvis-venv" ]; then
-        source "$HOME/jarvis-venv/bin/activate"
+    venv="${JARVIS_VENV:-$HOME/jarvis-venv}"
+    if [ -f "$venv/bin/activate" ]; then
+        # shellcheck disable=SC1091
+        source "$venv/bin/activate" || exit 1
         echo -e "${GREEN}✅ Virtual environment activated${NC}"
     else
         echo -e "${RED}❌ jarvis-venv not found. Please run:${NC}"
@@ -302,107 +123,89 @@ if [ -z "$VIRTUAL_ENV" ]; then
     fi
 fi
 
-# Initialize and migrate only the selected Memory database.
-SELECTED_DB="$PROJECT_ROOT/data/jarvis_memory$([ "$MODE" = local ] && echo _local).db"
-python3 -c "import sys; sys.path.insert(0, '$PROJECT_ROOT/lib'); from memory_db import MemoryDB; db=MemoryDB('$SELECTED_DB'); db.close()"
-if ! sqlite3 "$SELECTED_DB" "SELECT name FROM sqlite_master WHERE type='table' AND name='alerts'" 2>/dev/null | grep -q alerts; then
-    echo -e "${YELLOW}⚠️  Database not migrated. Running migration...${NC}"
-    "$PROJECT_ROOT/bin/migrate-proactive-db.py" "$MODE"
-    echo ""
-fi
-
-# Sync databases between cloud and local modes
-if [ "$MODE" == "local" ]; then
-    # Running in local mode - sync from cloud to local if cloud DB exists
-    if [ -f "$PROJECT_ROOT/data/jarvis_memory.db" ]; then
-        echo -e "${BLUE}🔄 Syncing data: cloud → local...${NC}"
-        "$PROJECT_ROOT/bin/sync-memory-db.py" --from cloud --to local
+# A same-mode repair must not run database or embedding sync under live workers.
+if (( running == 0 )); then
+    # Initialize and migrate only the selected Memory database.
+    SELECTED_DB="$PROJECT_ROOT/data/jarvis_memory$([ "$MODE" = local ] && echo _local).db"
+    python3 -c "import sys; sys.path.insert(0, '$PROJECT_ROOT/lib'); from memory_db import MemoryDB; db=MemoryDB('$SELECTED_DB'); db.close()"
+    if ! sqlite3 "$SELECTED_DB" "SELECT name FROM sqlite_master WHERE type='table' AND name='alerts'" 2>/dev/null | grep -q alerts; then
+        echo -e "${YELLOW}⚠️  Database not migrated. Running migration...${NC}"
+        "$PROJECT_ROOT/bin/migrate-proactive-db.py" "$MODE"
         echo ""
     fi
-else
-    # Running in cloud mode - sync from local to cloud if local DB exists
-    if [ -f "$PROJECT_ROOT/data/jarvis_memory_local.db" ]; then
-        echo -e "${BLUE}🔄 Syncing data: local → cloud...${NC}"
-        "$PROJECT_ROOT/bin/sync-memory-db.py" --from local --to cloud
-        echo ""
+
+    # Sync databases between cloud and local modes
+    if [ "$MODE" == "local" ]; then
+        # Running in local mode - sync from cloud to local if cloud DB exists
+        if [ -f "$PROJECT_ROOT/data/jarvis_memory.db" ]; then
+            echo -e "${BLUE}🔄 Syncing data: cloud → local...${NC}"
+            "$PROJECT_ROOT/bin/sync-memory-db.py" --from cloud --to local
+            echo ""
+        fi
+    else
+        # Running in cloud mode - sync from local to cloud if local DB exists
+        if [ -f "$PROJECT_ROOT/data/jarvis_memory_local.db" ]; then
+            echo -e "${BLUE}🔄 Syncing data: local → cloud...${NC}"
+            "$PROJECT_ROOT/bin/sync-memory-db.py" --from local --to cloud
+            echo ""
+        fi
     fi
-fi
 
-# Sync tool definitions to vector database
-echo -e "${BLUE}🔧 Syncing tool definitions...${NC}"
-TOOL_SYNC_LOG="$PROJECT_ROOT/logs/tool-sync-${MODE}.log"
-if python3 "$PROJECT_ROOT/bin/sync-tools.py" "$MODE" > "$TOOL_SYNC_LOG" 2>&1; then
-    echo -e "${GREEN}  ✅ Tool embeddings updated${NC}"
-else
-    TOOL_SYNC_STATUS=$?
-    echo -e "${YELLOW}  ⚠️  Tool embedding sync incomplete (exit $TOOL_SYNC_STATUS)${NC}"
-    echo -e "${YELLOW}     Existing Tool RAG vectors were preserved; background services will still start.${NC}"
-    echo -e "${YELLOW}     Details: $TOOL_SYNC_LOG${NC}"
-    tail -20 "$TOOL_SYNC_LOG" >&2
-fi
-echo ""
-
-# Health check: Verify embedding dimensions are correct
-echo -e "${BLUE}🩺 Checking embedding health...${NC}"
-if EMBEDDING_HEALTH_REPORT=$(python3 "$PROJECT_ROOT/bin/check-embeddings-health.py" "$MODE" 2>&1); then
-    echo -e "${GREEN}  ✅ Jarvis Embedding healthy (768 dimensions)${NC}"
-else
-    echo -e "${YELLOW}  ⚠️  Embedding health needs attention${NC}"
-    printf '%s\n' "$EMBEDDING_HEALTH_REPORT"
-    echo -e "${YELLOW}     Run: ./bin/check-embeddings-health.py $MODE${NC}"
+    # Sync tool definitions to vector database
+    echo -e "${BLUE}🔧 Syncing tool definitions...${NC}"
+    TOOL_SYNC_LOG="$PROJECT_ROOT/logs/tool-sync-${MODE}.log"
+    if python3 "$PROJECT_ROOT/bin/sync-tools.py" "$MODE" > "$TOOL_SYNC_LOG" 2>&1; then
+        echo -e "${GREEN}  ✅ Tool embeddings updated${NC}"
+    else
+        TOOL_SYNC_STATUS=$?
+        echo -e "${YELLOW}  ⚠️  Tool embedding sync incomplete (exit $TOOL_SYNC_STATUS)${NC}"
+        echo -e "${YELLOW}     Existing Tool RAG vectors were preserved; background services will still start.${NC}"
+        echo -e "${YELLOW}     Details: $TOOL_SYNC_LOG${NC}"
+        tail -20 "$TOOL_SYNC_LOG" >&2
+    fi
     echo ""
-    # Don't exit, but warn loudly
+
+    # Health check: Verify embedding dimensions are correct
+    echo -e "${BLUE}🩺 Checking embedding health...${NC}"
+    if EMBEDDING_HEALTH_REPORT=$(python3 "$PROJECT_ROOT/bin/check-embeddings-health.py" "$MODE" 2>&1); then
+        echo -e "${GREEN}  ✅ Jarvis Embedding healthy (768 dimensions)${NC}"
+    else
+        echo -e "${YELLOW}  ⚠️  Embedding health needs attention${NC}"
+        printf '%s\n' "$EMBEDDING_HEALTH_REPORT"
+        echo -e "${YELLOW}     Run: ./bin/check-embeddings-health.py $MODE${NC}"
+        echo ""
+        # Don't exit, but warn loudly
+    fi
+    echo ""
+
 fi
-echo ""
 
 # Save mode for watchdog cron to pick up on restart
-echo "$MODE" > "$PIDDIR/services_mode"
+echo "$MODE" > "$PIDDIR/services_mode" || exit 1
 
 echo -e "${GREEN}📡 Starting background services...${NC}"
 echo -e "   Mode: ${BLUE}$MODE${NC}"
 echo ""
 
-# Start follow-up daemon (with unbuffered output for real-time logging)
-echo -e "${BLUE}▶ Starting follow-up daemon...${NC}"
-nohup python3 -u "$FOLLOW_UP_SCRIPT" >> "$PROJECT_ROOT/logs/follow_up_daemon.log" 2>&1 &
-echo $! > "$FOLLOW_UP_PID"
-echo -e "${GREEN}  ✅ Follow-up daemon started (PID $(cat $FOLLOW_UP_PID))${NC}"
+for script in "${SERVICE_SCRIPTS[@]}"; do
+    name=${script##*/}
+    name=${name%.py}
+    if pid=$(running_service_pid "$name"); then
+        echo "Keeping $name (PID $pid)"
+        continue
+    fi
+    launch_service "$name" || exit 1
+    echo "Started $name (PID $(<"$PIDDIR/$name.pid"))"
+    if [[ "$name" != self_healing_daemon ]]; then
+        sleep 1
+    fi
+done
 
-# Wait a second between starts
-sleep 1
+if [[ $(check_services_pids) != "${#SERVICE_SCRIPTS[@]}" ]]; then
+    echo "Background services did not all stay running. Check ./bin/jarvis-services --status." >&2
+    exit 1
+fi
 
-# Start reminder scheduler (with unbuffered output for real-time logging)
-echo -e "${BLUE}▶ Starting reminder scheduler...${NC}"
-nohup python3 -u "$REMINDER_SCRIPT" >> "$PROJECT_ROOT/logs/reminder_scheduler.log" 2>&1 &
-echo $! > "$REMINDER_PID"
-echo -e "${GREEN}  ✅ Reminder scheduler started (PID $(cat $REMINDER_PID))${NC}"
-
-# Wait a second between starts
-sleep 1
-
-# Start scheduled task runner (with unbuffered output for real-time logging)
-echo -e "${BLUE}▶ Starting scheduled task runner...${NC}"
-nohup python3 -u "$SCHEDULED_TASK_SCRIPT" >> "$PROJECT_ROOT/logs/scheduled_task_runner.log" 2>&1 &
-echo $! > "$SCHEDULED_TASK_PID"
-echo -e "${GREEN}  ✅ Scheduled task runner started (PID $(cat $SCHEDULED_TASK_PID))${NC}"
-
-# Wait a second between starts
-sleep 1
-
-# Start optional phone delivery before the sibling supervisor.
-echo -e "${BLUE}▶ Starting optional phone notification worker...${NC}"
-nohup python3 -u "$NTFY_SCRIPT" >> "$PROJECT_ROOT/logs/ntfy_notifications.log" 2>&1 &
-echo $! > "$NTFY_PID"
-echo -e "${GREEN}  ✅ Phone notification worker started (PID $(cat "$NTFY_PID"))${NC}"
-sleep 1
-
-# Start self-healing last so sibling monitoring sees every daemon.
-echo -e "${BLUE}▶ Starting self-healing daemon...${NC}"
-nohup python3 -u "$SELF_HEALING_SCRIPT" >> "$PROJECT_ROOT/logs/self_healing_daemon.log" 2>&1 &
-echo $! > "$SELF_HEALING_PID"
-echo -e "${GREEN}  ✅ Self-healing daemon started (PID $(cat $SELF_HEALING_PID))${NC}"
-
-echo ""
 echo -e "${GREEN}✅ All services started successfully!${NC}"
 echo ""
 echo -e "${BLUE}Services:${NC}"

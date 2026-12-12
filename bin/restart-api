@@ -1,41 +1,38 @@
 #!/bin/bash
-# Restart Jarvis API
-# Use this to apply updates to API without stopping services
+# Restart just the API in the background for the dashboard.
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$PROJECT_ROOT" || exit 1
+# shellcheck source=bin/services-common.sh
+source "$PROJECT_ROOT/bin/services-common.sh" || exit 1
 
-echo "🔄 Restarting Jarvis API..."
-echo
-
-# Stop existing API (kill both jarvis-api and uvicorn/server.py)
-echo "Stopping API..."
-pkill -f "server.py" && echo "  ✓ Stopped server.py"
-pkill -f "uvicorn" && echo "  ✓ Stopped uvicorn"
-pkill -f "jarvis-api" && echo "  ✓ Stopped jarvis-api"
-
-sleep 3
-
-# Create logs directory if needed
-mkdir -p logs/api
-
-# Restart API in background
-echo
-echo "Starting API..."
-nohup ./bin/jarvis-api > logs/api/api-$(date +%Y-%m-%d).log 2>&1 &
-
-sleep 3
-
-# Check if running
-if curl -s http://localhost:8880/api/health > /dev/null 2>&1; then
-    echo
-    echo "✅ API restarted successfully!"
-    echo
-    echo "Check health:"
-    echo "  curl http://localhost:8880/api/health"
-    echo
-    echo "View docs:"
-    echo "  http://localhost:8880/docs"
-else
-    echo
-    echo "⚠️  API may not be running. Check logs:"
-    echo "  tail -f logs/api/api-\$(date +%Y-%m-%d).log"
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --local ) ]]; then
+    echo "Usage: ./bin/restart-api [--local]" >&2
+    exit 2
 fi
 
+# The launcher validates the mode and owns the whole restart under one lock.
+mkdir -p logs/api || exit 1
+log="logs/api/api-$(date +%Y-%m-%d).log"
+previous=$(running_service_pid jarvis-api)
+echo "🔄 Restarting Jarvis API..."
+nohup ./bin/jarvis-api --restart "$@" </dev/null >>"$log" 2>&1 &
+launcher=$!
+
+# Slow embedding sync can outlast this dashboard check. Never report the
+# previous server as the result of a new launch.
+sleep 3
+if ! kill -0 "$launcher" 2>/dev/null; then
+    wait "$launcher"
+    if [[ $? == 75 ]]; then
+        echo "Another API start or stop is in progress. No second launch was started." >&2
+        exit 75
+    fi
+    echo "API restart did not complete. Check $log" >&2
+    exit 1
+fi
+if current=$(running_service_pid jarvis-api) && [[ "$current" != "$previous" ]] &&
+    curl -fs --max-time 3 http://localhost:8880/api/health >/dev/null; then
+    echo "✅ API restarted successfully!"
+else
+    echo "API restart is still in progress. Check $log"
+fi

@@ -2,25 +2,34 @@
 # Restart Jarvis Background Services
 # Use this to apply updates to services without stopping API
 
+set -e
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$PROJECT_ROOT"
+# shellcheck source=bin/services-common.sh
+source "$PROJECT_ROOT/bin/services-common.sh"
+
+if [[ $# -eq 0 && -z "${JARVIS_MODE:-}" && $(check_services_pids) -gt 0 ]]; then
+    JARVIS_MODE=$(<"$PIDDIR/services_mode")
+    export JARVIS_MODE
+fi
+
+# Validate the chosen mode before stopping the current group.
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --local ) ]]; then
+    echo "Usage: ./bin/restart-services [--local]" >&2
+    exit 2
+fi
+if [[ "$1" == --local ]]; then
+    export JARVIS_MODE=local
+fi
+mode=$(./bin/resolve-jarvis-mode --require-config)
+[[ -f "$PROJECT_ROOT/config/$mode.env" ]] || { echo "Missing config/$mode.env" >&2; exit 1; }
+
 echo "🔄 Restarting Jarvis Background Services..."
-echo
-
-# Stop existing services
-echo "Stopping services..."
-pkill -f "self_healing_daemon" && echo "  ✓ Stopped self_healing_daemon"
-pkill -f "follow_up_daemon" && echo "  ✓ Stopped follow_up_daemon"
-pkill -f "reminder_scheduler" && echo "  ✓ Stopped reminder_scheduler"
-pkill -f "scheduled_task_runner" && echo "  ✓ Stopped scheduled_task_runner"
-pkill -f "ntfy_notifications.py" && echo "  ✓ Stopped ntfy_notifications"
-
+# Remove the native PID records under the same lock cron uses for recovery.
+./bin/jarvis-services --stop
 sleep 10
+./bin/jarvis-services "$@"
 
-# Restart all services
-echo
-echo "Starting services..."
-./bin/jarvis-services
-
-echo
 echo "✅ Services restarted!"
 echo
 echo "Check logs:"

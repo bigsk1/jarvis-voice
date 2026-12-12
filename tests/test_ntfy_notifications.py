@@ -425,5 +425,6 @@ def test_example_and_private_config_are_correctly_distributed():
     assert not example["enabled"] and not example["background_tasks"]["enabled"]
     for filename in (".gitignore", ".dockerignore"):
         assert "config/ntfy.json" in (root / filename).read_text().splitlines()
-    for filename in ("bin/jarvis-services", "docker/services.sh"):
+    assert "services-common.sh" in (root / "bin/jarvis-services").read_text()
+    for filename in ("bin/services-common.sh", "docker/services.sh"):
         assert "services/ntfy_notifications.py" in (root / filename).read_text()

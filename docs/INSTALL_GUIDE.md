@@ -818,17 +818,18 @@ if it crashes unexpectedly.
 
 > **Running Jarvis in Docker?** Skip this cron entry (or comment it out if already installed).
 > Docker uses `restart: unless-stopped` on containers and separate PID files under
-> `logs/docker/`. The native watchdog reads `logs/self_healing_daemon.pid` and will
-> fight Docker by spawning duplicate host daemons. See [docs/docker/README.md](docker/README.md).
+> `logs/docker/`. Keep host supervision disabled to avoid duplicate workers if
+> cron cannot see Docker. See [docs/docker/README.md](docker/README.md).
 
 ```bash
 # Add watchdog cron entry (native tmux install only — not Docker)
 (crontab -l 2>/dev/null; echo "# Jarvis watchdog - restart self_healing_daemon if it crashes"; echo "*/5 * * * * \$HOME/jarvis-voice/bin/watchdog-services.sh >> \$HOME/jarvis-voice/logs/watchdog.log 2>&1") | crontab -
 ```
 
-The watchdog checks every 5 minutes. It only restarts if the PID file exists
-but the process is dead (crash). If you intentionally stop services with
-`jarvis-services --stop`, the PID files are removed and the watchdog does nothing.
+The watchdog checks every 5 minutes. After a reboot, start the desired services
+as usual. Cron ignores PID files from previous boots and defers to an active
+launcher. It recovers the supervisor if its process disappears during this
+boot. An intentional `jarvis-services --stop` removes the PID files.
 
 See `docs/service/README.md` for the full supervision chain.
 

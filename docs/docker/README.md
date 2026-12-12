@@ -616,7 +616,7 @@ crontab -e
 # */5 * * * * $HOME/jarvis-voice/bin/watchdog-services.sh >> ...
 ```
 
-The watchdog reads `logs/self_healing_daemon.pid`. Docker uses `logs/docker/*.pid` instead, but a stale native cron entry will still spawn host daemons and cause duplicate reminders and TTS crash announcements.
+Docker manages its own `logs/docker/*.pid` files. The native watchdog skips recovery when it detects a running services container. If cron cannot see Docker and a native supervisor PID from this boot remains, cron can start duplicate host workers.
 
 ---
 

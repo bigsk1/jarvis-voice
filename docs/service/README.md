@@ -45,7 +45,7 @@ Auto-resolves alerts and monitors systemd services
 - Recovery notifications when service comes back
 
 **Sibling Daemon Monitoring:**
-- Monitors: `reminder_scheduler`, `follow_up_daemon`, `jarvis_api`
+- Monitors `reminder_scheduler`, `follow_up_daemon`, `scheduled_task_runner`, `ntfy_notifications` and a separately started `jarvis_api`.
 - 60 second grace period
 - Auto-restart for daemons, notify-only for API
 - Verbal alerts when down, recovery notifications when back up
@@ -102,26 +102,34 @@ self-healing itself. A lightweight cron job fills that gap.
 */5 * * * * ~/jarvis-voice/bin/watchdog-services.sh >> ~/jarvis-voice/logs/watchdog.log 2>&1
 ```
 
-**Logic:**
+The native launcher owns the first startup after a reboot. Cron verifies the
+supervisor's Python script using `/proc/<pid>/cmdline`. If that process is
+missing or belongs to another program, cron compares the PID file's timestamp
+with Linux boot time in `/proc/stat` to decide whether to recover it.
 
-| PID File | Process | Action |
-|----------|---------|--------|
-| Missing | — | Do nothing (intentional stop) |
-| Exists | Alive | Do nothing (healthy) |
-| Exists | Dead | Restart + TTS announce |
+| Supervisor PID record | Watchdog action |
+|---|---|
+| Expected Python process, regardless of PID file timestamp | Leave it running |
+| Missing, invalid or unmatched record from a previous boot | Leave services stopped |
+| Current boot with a dead or reassigned PID | Restart the supervisor in the saved mode and announce recovery |
+| Native startup, stop or worker repair holds the lock | Skip this check |
 
-This design respects `jarvis-services --stop` which removes PID files.
-Only unexpected crashes (stale PID file left behind) trigger a restart.
+The native scripts and supervisor use an exclusive file lock on
+`logs/services.lock`. The lock covers startup sync and PID publication.
+The launcher releases it when finished, even though the file remains.
+`jarvis-services --stop` removes the PID records so cron respects an intentional
+stop. `logs/services_mode` records the active cloud or local mode for recovery.
 
-**Mode awareness:** `jarvis-services` writes the active mode (`cloud` or `local`)
-to `logs/services_mode`. The watchdog reads this to source the correct env file
-before restarting, so it works for both cloud and local deployments.
+The five native daemons form one group. UI sessions such as Memory and
+Intelligence run independently. Docker uses its own container restart policy
+and `logs/docker/` PID files. Leave the host watchdog disabled for Docker.
 
 **Supervision chain:**
 ```
 cron (5 min) → watchdog → self_healing_daemon → reminder_scheduler
                                                → scheduled_task_runner
                                                → follow_up_daemon
+                                               → ntfy_notifications
                                                → jarvis_api (notify only)
 ```
 
@@ -129,7 +137,17 @@ cron (5 min) → watchdog → self_healing_daemon → reminder_scheduler
 
 ## Management
 
-### Start All Services
+### Start the background group
+
+Run `./bin/start services` for the tmux launcher or use the direct commands
+below. A fresh start launches the four workers first and the supervisor last.
+Repeating the command in the same mode starts missing daemons only, without
+rerunning sync under healthy workers. Stop the group before changing modes.
+A tmux pane left at the close prompt does not count as a live daemon.
+`./bin/start --stop` closes the services session before waiting for the lock,
+so it can cancel a startup sync. If run inside one of the managed tmux
+sessions, shutdown continues after that terminal closes.
+
 ```bash
 ./bin/jarvis-services
 
@@ -198,6 +216,11 @@ MONITORED_DAEMONS = {
         "script": "scheduled_task_runner.py",
         "restart": True,
     },
+    "ntfy_notifications": {
+        "pid_file": "logs/ntfy_notifications.pid",
+        "script": "ntfy_notifications.py",
+        "restart": True,
+    },
     "jarvis_api": {
         "pid_file": "logs/jarvis-api.pid",
         "script": "server.py",
@@ -214,11 +237,23 @@ DAEMON_GRACE_PERIOD = 60  # seconds before alerting
 - `restart: False` - Don't auto-restart (manual intervention required)
 - `notify_only: True` - Only speak notification, no restart attempt (e.g., for the API)
 
-**How PID monitoring works:**
-1. Reads PID from file (e.g., `logs/reminder_scheduler.pid`)
-2. Checks if process exists (`kill -0 PID`)
-3. Verifies it's the RIGHT process by checking `/proc/PID/cmdline` contains the script name
-4. This prevents false positives from PID reuse
+**How PID monitoring works**
+
+1. Verify each recorded PID runs the expected Python script. Symlinks to the same checkout work, and clock corrections cannot hide a running process.
+2. Ignore missing records and unmatched PIDs from previous boots. An unrelated process that reused a PID stays untouched.
+3. After 60 seconds down, recheck a worker under the same lock as the launcher before restarting and announcing it. The API remains notify-only.
+
+The native API launcher uses a separate `logs/jarvis-api.lock` during startup,
+stop and restart. A second launch or restart during sync leaves the first one
+in progress. The lock is released once the server PID is recorded. The
+dashboard's Restart API action and `./bin/jarvis-api --restart` preserve the
+running API's mode unless `--local` or `JARVIS_MODE` selects a mode explicitly.
+The launcher checks for the selected config before stopping the server.
+
+The launcher checks port 8880 before and after sync. It verifies the script
+for any listener found by `lsof` and leaves unrelated processes running.
+When available, `ss` also detects listeners whose owners are hidden from
+`lsof`. These checks cover sockets visible in the launcher's network namespace.
 
 **Notification Behavior:**
 - Notifications are sent **once** when a daemon goes down (after grace period)

@@ -52,7 +52,7 @@ def test_stop_builder_needs_no_mode_file_and_only_stops_its_session(tmp_path):
                             text=True, capture_output=True, timeout=10)
     assert result.returncode == 0, result.stdout + result.stderr
     assert log.read_text().splitlines() == [
-        "has-session -t jarvis-workflows", "kill-session -t jarvis-workflows",
+        "has-session -t =jarvis-workflows", "kill-session -t =jarvis-workflows",
     ]
 
 
@@ -67,7 +67,7 @@ def test_builder_is_in_status_and_full_stop(tmp_path):
     stop = subprocess.run([str(checkout / "bin/start"), "--stop"], env=env,
                           text=True, capture_output=True, timeout=10)
     assert stop.returncode == 0, stop.stdout + stop.stderr
-    assert "kill-session -t jarvis-workflows" in log.read_text()
+    assert "kill-session -t =jarvis-workflows" in log.read_text()
 
 
 def test_builder_existing_opposite_mode_is_rejected(tmp_path):

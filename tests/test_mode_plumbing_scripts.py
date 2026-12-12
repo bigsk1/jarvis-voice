@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 import yaml
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -53,7 +52,8 @@ def _write_executable(path: Path, content: str) -> None:
 def _native_checkout(tmp_path: Path) -> tuple[Path, dict[str, str], Path]:
     checkout = tmp_path / "checkout"
     _copy_mode_resolver(checkout)
-    shutil.copy2(ROOT / "bin" / "start", checkout / "bin")
+    for script in ("start", "services-common.sh", "jarvis-services"):
+        shutil.copy2(ROOT / "bin" / script, checkout / "bin")
     (checkout / "config").mkdir()
     (checkout / "config" / "local.env").write_text("LLM_PROVIDER=ollama\n")
     (checkout / "venv" / "bin").mkdir(parents=True)
@@ -107,6 +107,9 @@ def test_start_accepts_local_in_either_order_and_propagates_it(tmp_path, args):
     assert result.returncode == 0, result.stderr + result.stdout
     log = tmux_log.read_text()
     assert "JARVIS_MODE=local ./bin/jarvis-memory local" in log
+    assert log.count("new-session") == 1
+    assert "jarvis-services" not in log
+    assert not (checkout / "logs/services.lock").exists()
 
 
 def test_start_rejects_an_existing_opposite_mode_session(tmp_path):
@@ -515,6 +518,10 @@ def test_native_groups_delegate_one_worker_start_to_its_command(tmp_path, args):
     launches = [line for line in log.read_text().splitlines() if 'new-session' in line]
     assert all('jarvis-task-worker' not in line for line in launches)
     assert any('-s jarvis-web ' in line for line in launches)
+    if args == ('--ui-only',):
+        assert not any('-s jarvis-services ' in line for line in launches)
+    else:
+        assert any('-s jarvis-services ' in line for line in launches)
 
 
 @pytest.mark.parametrize('args', [('--ui-only',), ('--no-api',), ()])
@@ -557,8 +564,8 @@ def test_worker_management_failure_does_not_prevent_other_services(tmp_path, act
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
     assert len(worker_log.read_text().splitlines()) == 1
-    assert 'kill-session -t jarvis-web' in log.read_text() if action == '--stop' else 'new-session -d -s jarvis-web' in log.read_text()
-    assert 'kill-session -t jarvis-task-worker' not in log.read_text()
+    assert 'kill-session -t =jarvis-web' in log.read_text() if action == '--stop' else 'new-session -d -s jarvis-web' in log.read_text()
+    assert 'kill-session -t =jarvis-task-worker' not in log.read_text()
     if action == '--stop':
         assert '✅ Stopped jarvis-task-worker' not in result.stdout
         assert 'Task worker could not stop' in result.stdout
