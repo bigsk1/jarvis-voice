@@ -142,11 +142,11 @@ when returning to the tab, without fetching conversations or rebuilding the list
 
 | Feature | Details |
 |---------|---------|
-| **Server Logs Panel** | Real-time log streaming at bottom of UI  |
+| **Server Logs Panel** | Recent activity and live logs at the bottom of the UI |
 | **LLM call logs** | Model, tokens, cost, duration, tool called  |
 | **Tool call logs** | Tool name, duration, success/error, result preview  |
-| **Source toggles** | Enable/disable LLM, Tools, OpenCode, Feedback  |
-| **Expandable details** | Click entry to see full parsed JSON  |
+| **Source toggles** | Choose LLM, Tools, Workflows, OpenCode and Feedback |
+| **Expandable details** | Click an entry to see its parsed details |
 | **Resizable panel** | Drag to resize, state persisted  |
 | **`/logs` browser** | Read-only log explorer for `.json`, `.jsonl`, `.log`, and `.md` with search, lazy loading, and mobile drill-down |
 
@@ -1712,7 +1712,9 @@ Enhancing a draft does not execute tools or send the chat request.
 
 ### Server Logs Panel
 
-The Server Logs panel starts collapsed at the bottom of the UI on each page load. Click its header to open it and stream new server logs during a request.
+The **Server Logs** panel starts collapsed on every page load. Open it after a request finishes to see up to 100 recent entries from the selected sources, oldest first. New entries appear live while the panel is open. Closing and reopening the panel or reconnecting catches up on missed entries within the same limit.
+
+The panel shows server-wide activity across conversations. It reads up to the last 512 KiB of each selected source's daily file for today and, when needed, yesterday. For older activity or larger records, use the [Logs Viewer](#logs-read-only-browser-new).
 
 **UI Layout:**
 ```
@@ -1729,14 +1731,14 @@ The Server Logs panel starts collapsed at the bottom of the UI on each page load
 ```
 
 **Features:**
-- **Real-time streaming** - Tails log files, shows only NEW entries after subscribing
-- **Source toggles** - Enable/disable: LLM, Tools, OpenCode, Feedback
-- **Color-coded** - Purple=LLM, Green=Tools, Blue=OpenCode, Pink=Feedback
+- **Live streaming** - The panel keeps up to 500 rows on the page and unsubscribes when collapsed.
+- **Source toggles** - Choose LLM, Tools, Workflows, OpenCode or Feedback independently in each tab.
+- **Color-coded** - Purple=LLM, Green=Tools, Cyan=Workflows, Blue=OpenCode, Pink=Feedback
 - **Status colors** - Green=success, Red=error, Yellow=warning
-- **Expandable details** - Click any entry to see full parsed JSON
+- **Expandable details** - Click an entry to see its parsed details.
 - **Resizable** - Drag top edge to resize (100-600px)
 - **Auto-scroll** - Toggle on/off with ⬇️ button
-- **Clear** - Clears UI only (disk logs preserved)
+- **Clear** - Removes displayed rows until the page reloads. Files on disk stay intact.
 - **Persisted settings** - Height, auto-scroll, and enabled sources saved to localStorage
 
 <a id="logs-read-only-browser-new"></a>
@@ -1772,14 +1774,15 @@ A dedicated page at `/logs` for browsing structured and plain-text logs without 
 |--------|------|---------|
 | **LLM** | `logs/llm-calls-{date}.jsonl` | Model, tokens, cost, duration, tool called |
 | **Tools** | `logs/tools/tool-calls-{date}.jsonl` | Tool name, args, result, duration, success |
+| **Workflows** | `logs/workflows-{date}.jsonl` | Workflow name, steps, tools, duration, success |
 | **OpenCode** | `logs/opencode/opencode-{date}.jsonl` | Session events, status |
 | **Feedback** | `logs/feedback/feedback-{date}.jsonl` | Ratings, feedback text |
 
 **WebSocket Events:**
-- `logs:subscribe` - Start streaming (joins `logs_subscribers` room)
-- `logs:unsubscribe` - Stop streaming
-- `logs:entry` - Receives parsed log entry
-- `logs:set_sources` - Enable/disable specific sources
+- `logs:subscribe` and `logs:set_sources` - Select sources and optionally resume from the page's last per-source cursors.
+- `logs:subscribed` - Delivers recent entries and updated cursors to the requesting socket.
+- `logs:entry` - Delivers one new parsed entry with its cursor.
+- `logs:unsubscribe` - Stop streaming to this socket.
 
 **When to Use:**
 - Quick debugging during development

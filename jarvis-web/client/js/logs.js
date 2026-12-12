@@ -6,6 +6,10 @@ class LogPanelManager {
     constructor(socket) {
         this.socket = socket;
         this.isSubscribed = false;
+        this.subscriptionPending = false;
+        this.subscribedSources = new Set();
+        this.cursors = {};
+        this.discardPendingHistory = false;
         this.autoScroll = true;
         this.maxEntries = 500;  // Keep last 500 entries
         this.enabledSources = new Set(['llm', 'tool', 'workflow']);  // Default: LLM, Tools, and Workflows
@@ -49,8 +53,8 @@ class LogPanelManager {
                     this.enabledSources.delete(source);
                 }
                 
-                // Update server-side filtering
-                this._updateSourceFilter();
+                this._saveState();
+                this._syncSubscription();
             });
         });
         
@@ -65,6 +69,7 @@ class LogPanelManager {
             e.stopPropagation();
             this.autoScroll = !this.autoScroll;
             this.scrollBtn.dataset.enabled = this.autoScroll;
+            this._saveState();
         });
         
         // Resize handle
@@ -89,14 +94,13 @@ class LogPanelManager {
             this.panel.classList.add('collapsed');
             this.panel.style.height = '40px';
             document.body.classList.remove('log-panel-open');
-            this._unsubscribe();
         } else {
             this.panel.classList.remove('collapsed');
             this.panel.style.height = `${this.panelHeight}px`;
             document.body.classList.add('log-panel-open');
             document.body.style.setProperty('--log-panel-height', `${this.panelHeight}px`);
-            this._subscribe();
         }
+        this._syncSubscription();
     }
     
     _setupResize() {
@@ -126,61 +130,65 @@ class LogPanelManager {
     }
     
     _setupSocketEvents() {
-        console.log('[LOGS] Setting up socket events, socket:', this.socket ? 'exists' : 'null');
-        
-        // Subscribed confirmation
-        this.socket.on('logs:subscribed', (data) => {
-            console.log('[LOGS] Subscribed to sources:', data.sources);
-            this.isSubscribed = true;
-            this._addSystemEntry('Connected - showing new log entries');
-        });
-        
-        // Unsubscribed
-        this.socket.on('logs:unsubscribed', () => {
-            console.log('[LOGS] Unsubscribed from logs');
+        this.socket.on('connect', () => this._syncSubscription());
+        this.socket.on('disconnect', () => {
             this.isSubscribed = false;
+            this.subscriptionPending = false;
         });
-        
-        // Log entry received
-        this.socket.on('logs:entry', (entry) => {
-            // Only show if source is enabled locally
-            if (this.enabledSources.has(entry.source)) {
-                this._addEntry(entry);
+
+        this.socket.on('logs:subscribed', (data) => {
+            this.subscriptionPending = false;
+            this.isSubscribed = true;
+            this.subscribedSources = new Set(data.sources);
+            for (const [source, cursor] of Object.entries(data.cursors || {})) {
+                if (this.discardPendingHistory || (!this.isCollapsed && this.enabledSources.has(source))) {
+                    this.cursors[source] = cursor;
+                }
             }
+            if (!this.isCollapsed && !this.discardPendingHistory) {
+                for (const entry of data.history || []) {
+                    if (this.enabledSources.has(entry.source)) this._addEntry(entry, true);
+                }
+                this._scrollToBottom();
+            }
+            this.discardPendingHistory = false;
+            this._syncSubscription();
         });
-        
-        // Sources updated
-        this.socket.on('logs:sources_updated', (sources) => {
-            console.log('[LOGS] Sources updated:', sources);
+
+        this.socket.on('logs:unsubscribed', () => {
+            this.subscriptionPending = false;
+            this.isSubscribed = false;
+            this._syncSubscription();
         });
-    }
-    
-    _subscribe() {
-        if (this.isSubscribed) return;
-        
-        this.socket.emit('logs:subscribe', {
-            sources: Array.from(this.enabledSources)
-        });
-    }
-    
-    _unsubscribe() {
-        if (!this.isSubscribed) return;
-        
-        this.socket.emit('logs:unsubscribe');
-        this.isSubscribed = false;
-    }
-    
-    _updateSourceFilter() {
-        this.socket.emit('logs:set_sources', {
-            sources: Object.fromEntries(
-                ['llm', 'tool', 'workflow', 'opencode', 'thinking', 'feedback'].map(s => 
-                    [s, this.enabledSources.has(s)]
-                )
-            )
+
+        this.socket.on('logs:entry', (entry) => {
+            if (this.isCollapsed || !this.enabledSources.has(entry.source)) return;
+            if (entry.cursor) this.cursors[entry.source] = entry.cursor;
+            this._addEntry(entry, false);
         });
     }
-    
-    _addEntry(entry) {
+
+    _syncSubscription() {
+        // Serialize changes so a fast close or filter change can't overtake a replay.
+        if (this.subscriptionPending || !this.socket.connected) return;
+        if (this.isCollapsed) {
+            if (!this.isSubscribed) return;
+            this.subscriptionPending = true;
+            this.socket.emit('logs:unsubscribe');
+            return;
+        }
+
+        const sources = Array.from(this.enabledSources);
+        if (this.isSubscribed && sources.length === this.subscribedSources.size &&
+            sources.every(source => this.subscribedSources.has(source))) return;
+        this.subscriptionPending = true;
+        this.socket.emit(this.isSubscribed ? 'logs:set_sources' : 'logs:subscribe', {
+            sources,
+            after: { ...this.cursors }
+        });
+    }
+
+    _addEntry(entry, historical) {
         const div = document.createElement('div');
         div.className = `log-entry log-entry-${entry.level}`;
         
@@ -194,32 +202,45 @@ class LogPanelManager {
         
         // Format timestamp
         const time = new Date(entry.timestamp);
-        const timeStr = time.toLocaleTimeString('en-US', { 
-            hour12: false, 
-            hour: '2-digit', 
-            minute: '2-digit', 
-            second: '2-digit' 
+        const timeStr = time.toLocaleTimeString('en-US', {
+            hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit'
         });
+        const day = time.toDateString() === new Date().toDateString() ? '' :
+            time.toLocaleDateString('en-US', {month: 'short', day: 'numeric'}) + ' ';
         
         div.innerHTML = `
-            <span class="log-time">${timeStr}</span>
+            <span class="log-time">${day}${timeStr}</span>
             <span class="log-source log-source-${entry.source}">${entry.source.toUpperCase()}</span>
             <span class="log-message">${this._escapeHtml(entry.title)}</span>
             ${this._formatDetails(entry.details)}
         `;
         
-        // Highlight new entry
-        div.classList.add('new');
-        setTimeout(() => div.classList.remove('new'), 1000);
+        if (!historical) {
+            div.classList.add('new');
+            setTimeout(() => div.classList.remove('new'), 1000);
+        }
         
-        this.entries.appendChild(div);
+        // A newly enabled source can add older records to an existing timeline.
+        div.dataset.timestamp = entry.timestamp;
+        let next = null;
+        if (historical) {
+            let previous = this.entries.lastElementChild;
+            while (previous && previous.dataset.timestamp > entry.timestamp) {
+                next = previous;
+                previous = previous.previousElementSibling;
+            }
+        }
+        this.entries.insertBefore(div, next);
         
         // Trim old entries
         while (this.entries.children.length > this.maxEntries) {
             this.entries.removeChild(this.entries.firstChild);
         }
         
-        // Auto-scroll
+        if (!historical) this._scrollToBottom();
+    }
+
+    _scrollToBottom() {
         if (this.autoScroll) {
             this.entries.scrollTop = this.entries.scrollHeight;
         }
@@ -244,10 +265,7 @@ class LogPanelManager {
         `;
         
         this.entries.appendChild(div);
-        
-        if (this.autoScroll) {
-            this.entries.scrollTop = this.entries.scrollHeight;
-        }
+        this._scrollToBottom();
     }
     
     _formatDetails(details) {
@@ -274,7 +292,8 @@ class LogPanelManager {
     }
     
     _clearEntries() {
-        // Keep only the system message
+        // Keep the cursors so reopening the panel does not restore cleared rows.
+        this.discardPendingHistory = this.subscriptionPending && !this.isCollapsed;
         this.entries.innerHTML = '';
         this._addSystemEntry('Logs cleared');
     }
@@ -301,17 +320,13 @@ class LogPanelManager {
                 this.panelHeight = state.height || 200;
                 this.autoScroll = state.autoScroll !== false;
                 
-                if (state.enabledSources) {
-                    this.enabledSources = new Set(state.enabledSources);
-                    
-                    // Update UI toggles
+                if (Array.isArray(state.enabledSources)) {
+                    this.enabledSources.clear();
                     this.sourceToggles.querySelectorAll('.log-source-btn').forEach(btn => {
                         const source = btn.dataset.source;
-                        if (this.enabledSources.has(source)) {
-                            btn.classList.add('active');
-                        } else {
-                            btn.classList.remove('active');
-                        }
+                        const enabled = state.enabledSources.includes(source);
+                        if (enabled) this.enabledSources.add(source);
+                        btn.classList.toggle('active', enabled);
                     });
                 }
                 

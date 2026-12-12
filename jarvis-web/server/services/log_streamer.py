@@ -3,12 +3,12 @@ Log Streamer Service - Tails multiple JSONL log files and streams to WebSocket c
 """
 
 import json
-import time
 import threading
-from datetime import datetime
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
-from collections.abc import Callable
-from dataclasses import dataclass, asdict
 
 # Get project root
 JARVIS_ROOT = Path(__file__).parent.parent.parent.parent
@@ -17,15 +17,19 @@ JARVIS_ROOT = Path(__file__).parent.parent.parent.parent
 @dataclass
 class LogEntry:
     """Structured log entry for frontend display."""
-    source: str          # 'llm', 'tool', 'opencode', 'thinking'
+    source: str          # Key in LogStreamer.LOG_SOURCES
     timestamp: str       # ISO format
     level: str           # 'info', 'success', 'warning', 'error'
     title: str           # Short summary
     details: dict        # Full parsed data
     raw: str             # Original line (for debugging)
     
-    def to_dict(self):
-        return asdict(self)
+    def to_dict(self) -> dict:
+        """Only send fields displayed by the panel, never the original JSONL record."""
+        return {
+            'source': self.source, 'timestamp': self.timestamp, 'level': self.level,
+            'title': self.title, 'details': self.details,
+        }
 
 
 class LogStreamer:
@@ -65,137 +69,143 @@ class LogStreamer:
         }
     }
     
-    def __init__(self, callback: Callable[[LogEntry], None]):
-        """
-        Initialize streamer with a callback that receives LogEntry objects.
-        
-        Args:
-            callback: Function to call with each new log entry
-        """
+    HISTORY_LIMIT = 100
+    HISTORY_BYTES = 512 * 1024  # Per daily file, even for very large tool logs.
+
+    def __init__(self, callback: Callable[[dict], None]):
         self.callback = callback
-        self._running = False
-        self._threads: dict[str, threading.Thread] = {}
-        self._file_positions: dict[str, int] = {}
-        self._enabled_sources: dict[str, bool] = {
-            source: config['enabled'] 
-            for source, config in self.LOG_SOURCES.items()
-        }
-    
-    def start(self, sources: list[str] | None = None):
-        """Start tailing log files."""
-        if self._running:
+        self._lock = threading.Lock()
+        self._stopped = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._positions: dict[str, tuple[str, int]] = {}
+
+    @staticmethod
+    def _cursor(day: str, position: int) -> str:
+        # Lexically sortable, including rows with identical timestamps and content.
+        return f'{day}:{position:020d}'
+
+    @contextmanager
+    def subscribe(self, sources: list[str], after: dict) -> Iterator[dict]:
+        """Keep live delivery behind the snapshot until the socket has joined its rooms."""
+        with self._lock:
+            date = datetime.now().date()
+            today = date.isoformat()
+            yesterday = (date - timedelta(days=1)).isoformat()
+            history = []
+            cursors = {}
+            for source in sources:
+                since = after.get(source)
+                if not isinstance(since, str):
+                    since = ''
+                # An existing reader may still have unbroadcast lines. Leave those for
+                # its next poll so they cannot appear in both history and live events.
+                day, offset = self._positions.get(source, (today, None))
+                if day != today:
+                    # Existing subscribers must see the new day's first writes too.
+                    self._poll(source, today)
+                    _, offset = self._positions[source]
+                recent, end = self._recent(source, today, offset, since)
+                self._positions[source] = (today, end)
+                cursors[source] = self._cursor(today, end)
+                if len(recent) < self.HISTORY_LIMIT and since < today:
+                    older, _ = self._recent(source, yesterday, None, since)
+                    history.extend(older)
+                history.extend(recent)
+            if self._positions and self._thread is None:
+                self._thread = threading.Thread(target=self._tail_files, daemon=True)
+                self._thread.start()
+            history.sort(key=lambda row: row['timestamp'])
+            # Advance every selected source, including those outside the combined
+            # limit. Otherwise each reopen would pull in another batch of older rows.
+            yield {'history': history[-self.HISTORY_LIMIT:], 'cursors': cursors}
+
+    def stop(self) -> None:
+        self._stopped.set()
+        if self._thread:
+            self._thread.join()
+
+    def _get_log_path(self, source: str, day: str) -> Path:
+        return JARVIS_ROOT / self.LOG_SOURCES[source]['pattern'].format(date=day)
+
+    def _recent(self, source: str, day: str, offset: int | None, since: str) -> tuple[list[dict], int]:
+        """Read a bounded tail of complete JSONL records, returning the live byte offset."""
+        try:
+            with self._get_log_path(source, day).open('rb') as log:
+                end = log.seek(0, 2)
+                if offset is not None and offset <= end:
+                    end = offset
+                start = max(0, end - self.HISTORY_BYTES)
+                log.seek(start)
+                data = log.read(end - start)
+        except FileNotFoundError:
+            return [], 0
+        except OSError as exc:
+            print(f"[LOG_STREAMER] Cannot read {source}: {exc}")
+            return [], offset or 0
+
+        # A writer can still be finishing the last line. Retry it in the live reader.
+        complete = data.rfind(b'\n') + 1
+        end = start + complete
+        # The byte limit may have landed in the middle of a record.
+        first = data.find(b'\n') + 1 if start else 0
+        data = data[first:complete]
+        rows = []
+        pos = end
+        for line in reversed(data.split(b'\n')[:-1]):
+            if self._cursor(day, pos) <= since:
+                break
+            pos -= len(line) + 1
+            entry = self._parse_line(source, line)
+            if entry:
+                rows.append(entry.to_dict())
+                if len(rows) == self.HISTORY_LIMIT:
+                    break
+        rows.reverse()
+        return rows, end
+
+    def _parse_line(self, source: str, line: bytes) -> LogEntry | None:
+        try:
+            parse = getattr(self, self.LOG_SOURCES[source]['parse'])
+            entry = parse(line.decode('utf-8'), source)
+            if entry and isinstance(entry.timestamp, str):
+                return entry
+        except (AttributeError, LookupError, TypeError, ValueError, OverflowError, RecursionError):
+            # An invalid record must not prevent the next valid entry from appearing.
+            pass
+        return None
+
+    def _tail_files(self) -> None:
+        while not self._stopped.wait(0.5):
+            with self._lock:
+                today = datetime.now().date().isoformat()
+                for source in self._positions:
+                    try:
+                        self._poll(source, today)
+                    except OSError as exc:
+                        print(f"[LOG_STREAMER] Cannot tail {source}: {exc}")
+
+    def _poll(self, source: str, today: str) -> None:
+        """Read complete lines only, including the first write after a new file appears."""
+        day, pos = self._positions[source]
+        try:
+            log = self._get_log_path(source, today).open('rb')
+        except FileNotFoundError:
+            self._positions[source] = (today, 0)
             return
-        
-        self._running = True
-        
-        # Determine which sources to tail
-        if sources:
-            active_sources = [s for s in sources if s in self.LOG_SOURCES]
-        else:
-            active_sources = list(self.LOG_SOURCES.keys())
-        
-        for source in active_sources:
-            if self._enabled_sources.get(source, False):
-                thread = threading.Thread(
-                    target=self._tail_file,
-                    args=(source,),
-                    daemon=True
-                )
-                thread.start()
-                self._threads[source] = thread
-    
-    def stop(self):
-        """Stop all tailing threads."""
-        self._running = False
-        self._threads.clear()
-        self._file_positions.clear()
-    
-    def set_source_enabled(self, source: str, enabled: bool):
-        """Enable or disable a log source."""
-        if source in self.LOG_SOURCES:
-            self._enabled_sources[source] = enabled
-    
-    def get_enabled_sources(self) -> dict[str, bool]:
-        """Get current enabled state of all sources."""
-        return self._enabled_sources.copy()
-    
-    def _get_log_path(self, source: str) -> Path:
-        """Get the current log file path for a source."""
-        config = self.LOG_SOURCES[source]
-        today = datetime.now().strftime('%Y-%m-%d')
-        pattern = config['pattern'].format(date=today)
-        return JARVIS_ROOT / pattern
-    
-    def _tail_file(self, source: str):
-        """Tail a single log file, parsing and broadcasting new entries."""
-        config = self.LOG_SOURCES[source]
-        parse_method = getattr(self, config['parse'])
-        
-        current_date = datetime.now().strftime('%Y-%m-%d')
-        reported_missing = False
-        
-        print(f"[LOG_STREAMER] Starting tail for {source}")
-        
-        while self._running:
-            try:
-                # Check if date changed (new log file)
-                new_date = datetime.now().strftime('%Y-%m-%d')
-                if new_date != current_date:
-                    current_date = new_date
-                    self._file_positions.pop(source, None)
-                    reported_missing = False
-                
-                log_path = self._get_log_path(source)
-                
-                if not log_path.exists():
-                    if not reported_missing:
-                        print(f"[LOG_STREAMER] {source}: Waiting for {log_path}")
-                        reported_missing = True
-                    time.sleep(2)
-                    continue
-                
-                reported_missing = False
-                
-                # Get current position or start from end
-                if source not in self._file_positions:
-                    # Start from end of file (only show new entries)
-                    self._file_positions[source] = log_path.stat().st_size
-                
-                with open(log_path, 'r') as f:
-                    f.seek(self._file_positions[source])
-                    
-                    for line in f:
-                        if not self._running:
-                            break
-                        
-                        line = line.strip()
-                        if not line:
-                            continue
-                        
-                        try:
-                            entry = parse_method(line, source)
-                            if entry and self._enabled_sources.get(source, False):
-                                self.callback(entry)
-                        except Exception as e:
-                            # Send raw line on parse error
-                            entry = LogEntry(
-                                source=source,
-                                timestamp=datetime.now().isoformat(),
-                                level='error',
-                                title=f'Parse error: {str(e)[:50]}',
-                                details={'error': str(e)},
-                                raw=line[:500]
-                            )
-                            self.callback(entry)
-                    
-                    self._file_positions[source] = f.tell()
-                
-                time.sleep(0.5)  # Poll interval
-                
-            except Exception as e:
-                print(f"[LOG_STREAMER] Error tailing {source}: {e}")
-                time.sleep(2)
-    
+        with log:
+            if day != today or log.seek(0, 2) < pos:
+                pos = 0
+            log.seek(pos)
+            while not self._stopped.is_set():
+                line = log.readline()
+                if not line.endswith(b'\n'):
+                    break
+                pos = log.tell()
+                entry = self._parse_line(source, line)
+                if entry:
+                    self.callback({**entry.to_dict(), 'cursor': self._cursor(today, pos)})
+            self._positions[source] = (today, pos)
+
     def _parse_llm_entry(self, line: str, source: str) -> LogEntry | None:
         """Parse LLM call log entry."""
         try:
@@ -315,7 +325,7 @@ class LogStreamer:
                 success = result_obj.get('ok', True)
 
             duration = data.get('duration_ms', 0)
-            error = data.get('error', '') or result_obj.get('error', '')
+            error = data.get('error') or result_obj.get('error') or ''
             proxy = data.get('proxy', {})
             if not isinstance(proxy, dict):
                 proxy = {}
@@ -329,7 +339,7 @@ class LogStreamer:
                 duration_str = f"{duration:.0f}ms"
             
             title = f"{tool} → {duration_str}"
-            title += " ✓" if success else f" ✗ {error[:40]}"
+            title += " ✓" if success else f" ✗ {str(error)[:40]}"
             
             return LogEntry(
                 source=source,
@@ -413,7 +423,7 @@ class LogStreamer:
             data = json.loads(line)
             
             event = data.get('event', 'unknown')
-            session_id = data.get('session_id', '')[:8]
+            session_id = (data.get('session_id') or '')[:8]
             status = data.get('status', '')
             
             level = 'info'
@@ -450,12 +460,12 @@ class LogStreamer:
         try:
             data = json.loads(line)
             
-            rating = data.get('rating', 0)
+            rating = data.get('rating') or 0
             query = data.get('query', '')[:50]
             
             level = 'success' if rating >= 4 else 'warning' if rating >= 2 else 'error'
             
-            stars = '⭐' * rating + '☆' * (5 - rating)
+            stars = '⭐' * rating + '☆' * (5 - rating) if 1 <= rating <= 5 else 'Unrated'
             title = f"{stars} {query}..."
             
             return LogEntry(
@@ -474,23 +484,3 @@ class LogStreamer:
             )
         except json.JSONDecodeError:
             return None
-
-
-# Singleton instance for the app
-_streamer_instance: LogStreamer | None = None
-
-
-def get_log_streamer(callback: Callable[[LogEntry], None]) -> LogStreamer:
-    """Get or create the log streamer singleton."""
-    global _streamer_instance
-    if _streamer_instance is None:
-        _streamer_instance = LogStreamer(callback)
-    return _streamer_instance
-
-
-def stop_log_streamer():
-    """Stop the log streamer if running."""
-    global _streamer_instance
-    if _streamer_instance:
-        _streamer_instance.stop()
-        _streamer_instance = None

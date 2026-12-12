@@ -23,8 +23,10 @@
           fetch('/api/conversations/demo-research').then(r => r.json()).then(data => {
             deliver('conversation:loaded', data);
           });
-        } else if (name === 'logs:subscribe') {
-          setTimeout(() => deliver('logs:subscribed', {ok: true}), 0);
+        } else if (name === 'logs:subscribe' || name === 'logs:set_sources') {
+          setTimeout(() => deliver('logs:subscribed', {sources: payload.sources, history: []}), 0);
+        } else if (name === 'logs:unsubscribe') {
+          setTimeout(() => deliver('logs:unsubscribed', {}), 0);
         }
         if (typeof callback === 'function') callback({ok: true});
         return socket;

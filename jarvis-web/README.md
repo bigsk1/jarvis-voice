@@ -46,7 +46,7 @@ A modern, feature-rich web interface for Jarvis with real-time streaming, voice 
 - **Glow Intensity** - Customize holographic effects (off/low/medium/high)
 
 ### 🔧 Developer Features
-- **Real-time Server Logs** - Stream logs with source filters (`logs:subscribe` / `log:entry`):
+- **Server Logs** - The panel starts collapsed. Open it to see up to 100 recent entries from the selected sources, followed by live updates.
   - 🤖 LLM API calls
   - 🔧 Tool executions
   - 🔄 Workflow executions
@@ -290,7 +290,8 @@ Event names below are what the **server** emits / the **client** sends (see `cli
 | `cancel:ack` | Ack after cancel |
 | `completion_guard:updated` / `completion_guard:ticket_created` / `completion_guard:error` | Completion Guard UI |
 | `message_reaction:updated` / `message_reaction:error` | Latest-response human reaction result |
-| `log:entry` | Real-time log stream line |
+| `logs:subscribed` | Recent server logs and per-source cursors for this tab |
+| `logs:entry` | One live log entry with its cursor |
 | `logs:*` | Subscribe/sources ack helpers |
 | `proactive:snapshot` / `proactive:counts` | Current pending alerts and triggered reminders, including previously notified items |
 | `proactive:alert` / `proactive:reminder` | Newly triggered items for browser notifications and speech |

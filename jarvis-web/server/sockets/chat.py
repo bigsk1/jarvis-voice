@@ -17,7 +17,7 @@ from collections import OrderedDict
 from urllib.parse import urlparse
 from datetime import datetime
 from pathlib import Path
-from flask_socketio import emit, join_room, leave_room
+from flask_socketio import emit, join_room, leave_room, rooms
 from flask import request
 from ..services.chat_runs import ChatRuns
 from ..services.conversation_store import ConversationBusyError
@@ -312,6 +312,8 @@ class ChatHandler:
             combine_feedback_tools_fn=self._combine_feedback_tools,
             default_excluded_tools=set(self.DEFAULT_COMPLETION_GUARD_EXCLUDED_TOOLS),
         )
+        from ..services.log_streamer import LogStreamer
+        self._log_streamer = LogStreamer(self._broadcast_log)
         self._register_handlers()
 
     @staticmethod
@@ -3598,46 +3600,33 @@ Previous structured data:
         # =====================
         
         @self.socketio.on('logs:subscribe')
+        @self.socketio.on('logs:set_sources')
         def handle_logs_subscribe(data):
-            """Subscribe to log streaming"""
-            session_id = request.sid
-            sources = data.get('sources', ['llm', 'tool'])  # Default sources
-            
-            print(f"[LOGS] Client {session_id[:8]} subscribing to logs: {sources}")
-            
-            # Join logs room
-            join_room('logs_subscribers')
-            
-            # Start log streamer if not running
-            self._ensure_log_streamer_running()
-            
-            emit('logs:subscribed', {
-                'sources': sources,
-                'available': list(self._get_log_sources().keys())
-            })
-        
+            """Replay only to this socket, then stream its selected sources."""
+            data = data if isinstance(data, dict) else {}
+            requested = data.get('sources', ['llm', 'tool', 'workflow'])
+            available = list(self._log_streamer.LOG_SOURCES)
+            if isinstance(requested, dict):
+                requested = [s for s, enabled in requested.items() if enabled is True]
+            sources = [s for s in available if isinstance(requested, list) and s in requested]
+            after = data.get('after')
+            if not isinstance(after, dict):
+                after = {}
+            # A live row can arrive while a filter change is in flight. Only
+            # replay newly selected sources, never the ones still streaming.
+            joined = rooms()
+            added = [source for source in sources if f'logs:{source}' not in joined]
+            with self._log_streamer.subscribe(added, after) as snapshot:
+                self._set_log_rooms(sources)
+                emit('logs:subscribed', {
+                    'sources': sources, 'available': available, **snapshot,
+                })
+
         @self.socketio.on('logs:unsubscribe')
         def handle_logs_unsubscribe():
-            """Unsubscribe from log streaming"""
-            session_id = request.sid
-            leave_room('logs_subscribers')
-            print(f"[LOGS] Client {session_id[:8]} unsubscribed from logs")
+            self._set_log_rooms([])
             emit('logs:unsubscribed', {})
-        
-        @self.socketio.on('logs:set_sources')
-        def handle_logs_set_sources(data):
-            """Enable/disable specific log sources"""
-            sources = data.get('sources', {})  # {source: enabled}
-            
-            
-            # Get or create streamer
-            streamer = self._get_log_streamer()
-            if streamer:
-                for source, enabled in sources.items():
-                    streamer.set_source_enabled(source, enabled)
-                
-                emit('logs:sources_updated', streamer.get_enabled_sources())
-        
+
         @self.socketio.on('logs:get_sources')
         def handle_logs_get_sources():
             """Get available log sources and their enabled state"""
@@ -3661,28 +3650,23 @@ Previous structured data:
             'llm': 'LLM API calls (tokens, cost, latency)',
             'tool': 'Tool executions (success, timing)',
             'opencode': 'OpenCode sessions',
-            'thinking': 'Reasoning decisions (if enabled)',
+            'workflow': 'Workflow executions',
             'feedback': 'Feedback ratings'
         }
         return descriptions.get(source, source)
     
-    def _ensure_log_streamer_running(self):
-        """Ensure the log streamer is running and broadcasting"""
-        if not hasattr(self, '_log_streamer') or self._log_streamer is None:
-            from ..services.log_streamer import LogStreamer
-            
-            def broadcast_log(entry):
-                """Broadcast log entry to all subscribed clients"""
-                self.socketio.emit('logs:entry', entry.to_dict(), room='logs_subscribers')
-            
-            self._log_streamer = LogStreamer(broadcast_log)
-            self._log_streamer.start()
-            print("[LOGS] Log streamer started")
-    
-    def _get_log_streamer(self):
-        """Get the log streamer instance"""
-        return getattr(self, '_log_streamer', None)
-    
+    def _set_log_rooms(self, sources: list[str]) -> None:
+        """Keep each browser's filters independent of the shared file reader."""
+        for source in self._log_streamer.LOG_SOURCES:
+            room = f'logs:{source}'
+            if source in sources:
+                join_room(room)
+            else:
+                leave_room(room)
+
+    def _broadcast_log(self, entry: dict) -> None:
+        self.socketio.emit_authenticated('logs:entry', entry, room=f"logs:{entry['source']}")
+
     def _get_conversation_context(self, conversation_id: str) -> list:
         """Get recent conversation history for LLM context"""
         try:
