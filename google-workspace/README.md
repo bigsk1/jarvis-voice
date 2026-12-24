@@ -2,7 +2,7 @@
 
 Jarvis can use a dedicated **consumer Gmail account** through
 [Google Workspace MCP](https://github.com/taylorwilsdon/google_workspace_mcp).
-The pinned v2.9.0 container exposes 110 tools in its complete tier for Gmail,
+The pinned v2.11.0 container exposes 110 tools in its complete tier for Gmail,
 Drive, Calendar, Docs, Sheets, Slides, Forms, Tasks, Contacts and Apps Script.
 This standalone Compose project is optional. A fresh clone has the MCP ENV
 gate off and never connects to or starts this service.
@@ -255,9 +255,10 @@ a successful Google read is a current snapshot and a successful write is an
 operation receipt. Internal freshness/trust flags and context sizes are not
 user-facing caveats. Compacting a complete receipt or dropping its duplicate
 upstream text does not imply missing content; actual omissions remain flagged.
-Gmail Draft IDs and Message IDs are separate. To inspect a created draft, search
-with `in:drafts` and its subject, then pass the returned Message ID to
-`get_gmail_message_content`. Jarvis rejects draft IDs at that message endpoint.
+To inspect an unsent draft, call `draft_gmail_message(action="list")` with an
+optional Gmail `query`. Match the Draft ID and pass that row's current Message ID
+to `get_gmail_message_content`. List again after an edit because the underlying
+Message ID can change. Jarvis rejects Draft IDs at the message endpoint.
 
 ### Tool RAG descriptions and discovery
 
@@ -540,7 +541,52 @@ stored vector below the dense threshold does not gain this exception. `BLOCKED_T
 excluded. Changing enablement, credentials or profiles still needs the normal
 registry reload; temporary downtime no longer requires restarting Jarvis.
 
-## Upgrading to 2.9.0
+## Upgrading to 2.11.0
+
+Run `bin/jarvis-google start`, then `bin/jarvis-google check --live`. Sync Tool
+RAG and reload registries for each enabled mode. The 110 tools from v2.9.0 keep
+their names and required inputs. Reuse the existing OAuth grant, private token
+and storage. The container user needs write access to the credentials directory
+because OAuth refresh now saves a temporary file there and renames it.
+
+- **Gmail drafts.** Creation remains the default. Revise a draft in place with
+  `action="update"` and `draft_id`. Omitted fields retain their values, including
+  priority. Use `clear_fields` to empty fields and supply the body for attachment
+  changes. `action="delete"` permanently discards a draft and bypasses Trash, so
+  the tool now has a destructive hint. To send an existing draft exactly as
+  reviewed, use `send_gmail_message(draft_id=...)` only when asked to send it.
+- **Gmail conversations.** `search_gmail_messages(group_by_thread=true)` returns
+  one result per conversation. Add `include_headers=true` for a summary. The
+  last message may differ from the matching one. Repeat the query and grouping
+  with the returned page token. Inline plain text now has the same 20,000
+  character cap as HTML. Start a complete read with `page_offset=0`, then use
+  Jarvis's `pagination.next_offset` and `body_sha256` as `expected_sha256`.
+  The command inbox still authenticates the full raw message.
+- **Docs.** `inspect_doc_structure(find_text=...)` finds case-sensitive literal
+  text within paragraphs and table cells. Specify the target tab. The exact
+  count and up to 50 UTF-16 ranges survive long structure reports. A bounded
+  follow-up can contain fewer ranges. Check `text_matches.truncated` and
+  re-inspect after edits before reusing offsets.
+- **Sheets.** `modify_sheet_values(append=true, range_name="Sheet1!A:D", ...)`
+  inserts whole rows after the logical table, moving cells below it in other
+  columns too. Check adjacent data first. Supply a values grid or CSV/TSV
+  `stash_ref`. Named tables still have `append_table_rows`.
+- **Calendar.** Filter listings with `event_types=["birthday", "outOfOffice"]`
+  or sort by modification time with `order_by="updated"` (oldest first).
+  The optional attendee notification cap and quoted Gmail timezone are unset
+  in this deployment, preserving current behavior.
+- **Contacts and Forms.** Inspect `get_contact(raw=true)` before editing People
+  API fields with `manage_contact(person=...)`. Each supplied field replaces all
+  its entries and an empty list clears it. Keep memberships and photos on their
+  dedicated operations. Forms responses include available respondent emails,
+  scores, grades and feedback.
+
+See the upstream notes for [v2.10.0](https://github.com/taylorwilsdon/google_workspace_mcp/releases/tag/v2.10.0),
+[v2.10.1](https://github.com/taylorwilsdon/google_workspace_mcp/releases/tag/v2.10.1),
+[v2.10.2](https://github.com/taylorwilsdon/google_workspace_mcp/releases/tag/v2.10.2)
+and [v2.11.0](https://github.com/taylorwilsdon/google_workspace_mcp/releases/tag/v2.11.0).
+
+### Earlier 2.9.0 migration notes
 
 Run `bin/jarvis-google start` and `bin/jarvis-google check --live`. Refresh Tool
 RAG and reload the registries for each enabled mode. From v2.7.1, the same

@@ -2,7 +2,7 @@
 
 Jarvis uses a separately hosted Crawl4AI REST service for page text and screenshots.
 The integration uses native Bearer tokens and has been verified with the secured
-Crawl4AI 0.9.6 Docker API.
+Crawl4AI 0.9.7 Docker API.
 
 ## Configuration and authentication
 
@@ -58,7 +58,7 @@ API features without server-side code execution or LLM credentials.
 the inline base64 `screenshot`, and saves a local JPEG resized to at most 2000px.
 Its result preserves `url`, `screenshot_path`, `size_bytes`, `wait_seconds`, and
 optional `analysis`. `analyze: true` uses Jarvis's configured vision provider.
-Capture requests time out after 45 seconds. Crawl4AI 0.9.6 caps its server-side
+Capture requests time out after 45 seconds. Crawl4AI 0.9.7 caps its server-side
 screenshot wait at 60 seconds. Optional vision work shares the existing
 foreground caller's deadline. The default file is temporary, and a workflow can
 copy it into Stash for durable references.

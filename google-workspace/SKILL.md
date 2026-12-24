@@ -15,12 +15,27 @@ leave a fresh clone usable. Preserve the pinned container digest, explicit
 environment allowlist, private storage, localhost binding and Bearer wrapper.
 Keep complete-tier/full-access tools unless the user requests different access.
 Consumer accounts cannot use Workspace Chat or domain-wide delegation.
-The digest-pinned v2.9.0 base uses the existing Jarvis runtime entrypoint for
+The digest-pinned v2.11.0 base uses the existing Jarvis runtime entrypoint for
 Bearer auth, file staging, OAuth access-log suppression and Apps Script execution
 protections. Keep stateful HTTP on this single instance. The upstream optional
 `WORKSPACE_MCP_STATELESS_HTTP` flag serves load-balanced deployments.
 Recheck actual image packages on later upgrades rather than assuming a tag is
 advisory-free or restoring obsolete overlay pins.
+
+The credentials directory must be writable for atomic OAuth refreshes.
+Use `draft_gmail_message(action="list")` to match a Draft ID to its current
+Message ID. Update by Draft ID, then list again before reading. Draft deletion
+permanently bypasses Trash. Send a reviewed draft with only `draft_id` on
+`send_gmail_message` when requested. Group Gmail results with
+`group_by_thread=true` for one result per conversation. Follow the group cursor
+with the same query and grouping. Page long plain-text and HTML bodies.
+
+For Docs phrase locations use `inspect_doc_structure(find_text=...)` with
+the intended tab. Check `text_matches.truncated` before using the UTF-16 ranges.
+Sheets `append=true` inserts whole rows after the logical table, shifting
+adjacent data below it. Calendar `order_by="updated"` sorts oldest changes first.
+Use `get_contact(raw=true)` before editing advanced `person` fields, since
+each supplied field replaces all its entries.
 
 Docs `modify_doc_text`, `find_and_replace_doc` and
 `batch_update_doc` use direct edits by default. Pass `write_mode="SUGGEST"`

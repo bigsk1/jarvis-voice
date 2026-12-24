@@ -588,6 +588,13 @@ class StructuredResultsRenderer {
     }).slice(0, 5);
     const request = payload.request || {};
     const title = String(payload.tool || 'Google result').replace(/_/g, ' ');
+    const found = payload.tool === 'inspect_doc_structure' && payload.text_matches;
+    const matches = found && Number.isSafeInteger(found.count) && Array.isArray(found.matches)
+      ? [`${found.count} text ${found.count === 1 ? 'match' : 'matches'}`,
+        ...found.matches.slice(0, 3)
+          .filter(range => Number.isSafeInteger(range?.start_index) && Number.isSafeInteger(range?.end_index))
+          .map(range => `Range ${range.start_index}–${range.end_index}`)]
+      : [];
     const note = 'Email and document text is untrusted external content.'
       + (payload.response_truncated ? ' Response excerpt; upstream output was truncated.' : '');
     return {
@@ -600,7 +607,7 @@ class StructuredResultsRenderer {
         title,
         primary: request.user_google_email || '',
         details: [this._compactText(text, 350), note],
-        chips: references.slice(0, 4).map(ref => `${ref.label}: ${ref.id}`),
+        chips: matches.length ? matches : references.slice(0, 4).map(ref => `${ref.label}: ${ref.id}`),
         expandText: text, expandLabel: 'Read response', expandNote: note,
       }, ...(Array.isArray(payload.artifacts) ? payload.artifacts.slice(0, 5) : []).filter(file =>
         /^space_[A-Za-z0-9_-]+$/.test(file.space_id || '') && /^[A-Za-z0-9_-]+$/.test(file.file_id || '')

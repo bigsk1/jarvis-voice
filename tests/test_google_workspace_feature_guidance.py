@@ -26,6 +26,29 @@ def _nullable(kind: str) -> dict:
 # Representative added fields from the tagged upstream schemas. The local
 # metadata must supplement discovery without replacing those schemas.
 FEATURE_PARAMETERS = {
+    "search_gmail_messages": {
+        "query": {"type": "string"},
+        "include_headers": {"type": "boolean", "default": False},
+        "group_by_thread": {"type": "boolean", "default": False},
+    },
+    "inspect_doc_structure": {
+        "document_id": {"type": "string"},
+        "find_text": {"type": "string"},
+    },
+    "get_events": {
+        "event_types": {"type": "array", "items": {"type": "string"}},
+        "order_by": {"type": "string", "enum": ["startTime", "updated"]},
+    },
+    "get_contact": {
+        "contact_id": {"type": "string"},
+        "raw": {"type": "boolean", "default": False},
+    },
+    "manage_contact": {
+        "action": {"type": "string"},
+        "contact_id": {"type": "string"},
+        "person": {"type": "object", "additionalProperties": True},
+        "file_path": {"type": "string"},
+    },
     "get_gmail_message_content": {
         "message_id": {"type": "string"},
         "body_format": {"type": "string", "enum": ["text", "html", "raw"], "default": "text"},
@@ -55,6 +78,7 @@ FEATURE_PARAMETERS = {
         "include_links": {"type": "boolean", "default": False},
     },
     "send_gmail_message": {
+        "draft_id": {"type": "string"},
         "to": _nullable("string"),
         "subject": _nullable("string"),
         "body": _nullable("string"),
@@ -66,13 +90,20 @@ FEATURE_PARAMETERS = {
         "quote_original": {"type": "boolean", "default": False},
     },
     "draft_gmail_message": {
+        "action": {"type": "string", "enum": ["create", "update", "delete", "list"], "default": "create"},
+        "draft_id": {"type": "string"},
+        "query": {"type": "string"},
+        "page_size": {"type": "integer", "default": 25, "minimum": 1, "maximum": 100},
+        "page_token": {"type": "string"},
+        "clear_fields": {"type": "array", "items": {"type": "string",
+                         "enum": ["to", "cc", "bcc", "subject", "attachments"]}},
         "to": _nullable("string"),
         "subject": _nullable("string"),
         "body": _nullable("string"),
         "thread_id": _nullable("string"),
         "reply_all": {"type": "boolean", "default": False},
         "direction": {"type": "string", "enum": ["auto", "ltr", "rtl"], "default": "auto"},
-        "priority": {"type": "string", "enum": ["high", "normal", "low"], "default": "normal"},
+        "priority": {"type": "string", "enum": ["high", "normal", "low"]},
     },
     "read_sheet_values": {
         "spreadsheet_id": {"type": "string"},
@@ -80,6 +111,7 @@ FEATURE_PARAMETERS = {
         "include_validation": {"type": "boolean", "default": False},
     },
     "modify_sheet_values": {
+        "append": {"type": "boolean", "default": False},
         "spreadsheet_id": {"type": "string"},
         "range_name": {"type": "string"},
         "source_range": _nullable("string"),
@@ -287,6 +319,10 @@ def _tools() -> list[dict]:
             },
             "required": ["user_google_email", *{
                 "manage_calendar": ["action"],
+                "search_gmail_messages": ["query"],
+                "inspect_doc_structure": ["document_id"],
+                "get_contact": ["contact_id"],
+                "manage_contact": ["action"],
                 "get_doc_content": ["document_id"],
                 "get_doc_as_markdown": ["document_id"],
                 "get_presentation": ["presentation_id"],
@@ -329,6 +365,7 @@ def test_feature_metadata_preserves_provider_schemas_and_account_binding(tool_na
         "get_gmail_message_content": {"stash", "stash_space_id"},
         "create_drive_file": {"stash_ref"},
         "modify_sheet_values": {"stash_ref"},
+        "manage_contact": {"stash_ref"},
     }.get(tool_name, set())
     assert properties.keys() == expected.keys() | bridge_fields
     for name, contract in expected.items():
@@ -359,6 +396,17 @@ def test_sheet_import_guidance_exposes_the_stash_file_source():
 
 
 @pytest.mark.parametrize(("tool_name", "argument"), [
+    ("search_gmail_messages", {"query": "in:inbox", "group_by_thread": True, "include_headers": True}),
+    ("draft_gmail_message", {"action": "list", "query": "subject:fixture", "page_size": 5}),
+    ("draft_gmail_message", {"action": "update", "draft_id": "r-123", "clear_fields": ["cc"]}),
+    ("draft_gmail_message", {"action": "delete", "draft_id": "r-123"}),
+    ("send_gmail_message", {"draft_id": "r-123"}),
+    ("inspect_doc_structure", {"document_id": "doc-123", "find_text": "Budget"}),
+    ("modify_sheet_values", {"spreadsheet_id": "sheet-123", "range_name": "Budget!A:C",
+                             "append": True, "values": [[1, 2, 3]]}),
+    ("get_events", {"event_types": ["birthday", "fromGmail"], "order_by": "updated"}),
+    ("get_contact", {"contact_id": "c123", "raw": True}),
+    ("manage_contact", {"action": "update", "contact_id": "c123", "person": {"events": []}}),
     ("get_drive_file_content", {"file_id": "file-123", "offset": 3200, "full_content": False}),
     ("get_gmail_message_content", {
         "message_id": "18abc123", "page_offset": 0, "page_size": 1800,
@@ -558,7 +606,12 @@ def test_inspection_prerequisites_stay_bounded_and_respect_exclusions():
 def test_guidance_keeps_gmail_routing_and_destructive_boundaries_explicit():
     metadata = _config()["tool_metadata"]
     assert "prefer the native send_email" in metadata["send_gmail_message"]["description_prefix"]
-    assert "Draft ID, not a Gmail Message ID" in metadata["draft_gmail_message"]["description_prefix"]
+    assert "only draft_id" in metadata["send_gmail_message"]["description_prefix"]
+    assert "bypasses Trash" in metadata["draft_gmail_message"]["description_prefix"]
+    assert "clear_fields" in metadata["draft_gmail_message"]["description_prefix"]
+    assert "whole rows" in metadata["modify_sheet_values"]["description_prefix"]
+    assert "ascending" in metadata["get_events"]["description_prefix"]
+    assert "replaces the entire field" in metadata["manage_contact"]["description_prefix"]
     assert "replace_existing=false to append" in metadata["manage_doc_tab"]["description_prefix"]
     assert "top-left value" in metadata["format_sheet_range"]["description_prefix"]
     assert "including checkboxes" in metadata["format_sheet_range"]["description_prefix"]
@@ -616,6 +669,10 @@ def test_current_catalog_keeps_calendar_and_slide_replacements():
 
 
 @pytest.mark.parametrize(("tool_name", "arguments", "text"), [
+    ("draft_gmail_message", {"action": "update", "draft_id": "r123", "clear_fields": ["cc"]}, "Draft ID: r123"),
+    ("get_events", {"event_types": ["birthday"], "order_by": "updated", "single_events": False}, "Events"),
+    ("modify_sheet_values", {"spreadsheet_id": "sheet-123", "range_name": "Budget!A:C", "append": True}, "Appended"),
+    ("get_contact", {"contact_id": "c123", "raw": True}, "Contact"),
     ("manage_event", {
         "action": "move", "calendar_id": "source@example.test", "event_id": "event123",
         "destination_calendar_id": "destination@example.test", "send_updates": "none",

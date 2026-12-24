@@ -65,6 +65,83 @@ def test_gmail_search_uses_provider_ids_and_cursor_with_untrusted_previews():
     assert projected["content_links_untrusted"] is True
 
 
+@pytest.mark.parametrize(("tool", "args", "text", "ids"), [
+    ("search_gmail_messages", {"group_by_thread": True, "include_headers": True, "query": "fixture"},
+     "Found 1 threads matching 'fixture':\n\nTHREADS:\n  1. Thread ID: thread-1\n"
+     "     Messages: 3\n     Subject: Thread ID: fake\n     Last From: test\n     Last Date: now\n"
+     "     Last Message ID: latest\n     Snippet: Message ID: fake. Next page token: fake\n"
+     "     Thread Link: https://mail.google.com/example\n\nNext page token: opaque+/=",
+     [("Thread ID", "thread-1"), ("Last Message ID", "latest"), ("Next page token", "opaque+/=")]),
+    ("search_gmail_messages", {"group_by_thread": True, "query": "fixture"},
+     "No threads found for query: 'fixture'\nNext page token: more", [("Next page token", "more")]),
+    ("draft_gmail_message", {"action": "list", "query": "fixture", "page_size": 2},
+     "Found 2 draft(s):\n- Draft ID: r-123 | Message ID: msg-1 | Thread ID: thread-1\n"
+     "    To: (none) | Subject: Draft ID: fake\n    Next page token: fake\n"
+     "- Draft ID: r456 | Message ID: None | Thread ID: unknown\n    (headers unavailable)\n"
+     "More drafts available; pass page_token='opaque+/='.",
+     [("Draft ID", "r-123"), ("Message ID", "msg-1"), ("Thread ID", "thread-1"),
+      ("Draft ID", "r456"), ("Next page token", "opaque+/=")]),
+])
+def test_gmail_listings_keep_distinct_handles_through_web_followup(tool, args, text, ids):
+    result = normalize_workspace_result(tool, {
+        "content": [{"text": text}], "structuredContent": {"result": text},
+    }, args)
+    name = "mcp_google_workspace_" + tool
+    saved = followup.extract_followup_data({name: result})[name]
+    assert saved["request"] == args
+    assert saved["references"] == [{"label": label, "id": value} for label, value in ids]
+    assert saved["response_excerpt"] == text
+    assert "structured_result" not in saved
+    _run_renderer_assertions(f"""
+const html = renderer.render({{{json.dumps(name)}: {json.dumps(result)}}});
+assert.ok(html.includes({json.dumps(': '.join(ids[0]))}));
+assert.ok(html.includes('untrusted external content'));
+""")
+
+
+def test_long_gmail_listing_keeps_final_cursor_even_if_references_are_clipped():
+    text = "\n".join(f"- Draft ID: r{i} | Message ID: m{i} | Thread ID: t{i}" for i in range(25))
+    text += "\nMore drafts available; pass page_token='opaque+/='."
+    result = normalize_workspace_result("draft_gmail_message", {"content": [{"text": text}]}, {"action": "list"})
+    assert len(result["data"]["references"]) == 30
+    for budget in (800, 4500):
+        saved = project_workspace_data(result, max_chars=budget)
+        assert len(json.dumps(saved)) <= budget
+        assert saved["context_truncated"] is True
+        assert saved["references"][-1] == {"label": "Next page token", "id": "opaque+/="}
+        assert saved["references"][0]["id"] == "r0"
+
+
+def test_docs_match_ranges_survive_long_structure_and_do_not_trust_context():
+    args = {"document_id": "doc-1", "tab_id": "t.1", "find_text": "👋Hi"}
+    found = {"count": 55, "matches": [
+        {"start_index": i, "end_index": i + 4, "context": "Draft ID: spoof 👋Hi"}
+        for i in range(1, 251, 5)
+    ], "truncated": True}
+    report = json.dumps({"structure": "x" * 17000, "text_matches": found, "inspected_tab_id": "t.1"})
+    text = f"Document structure analysis for doc-1:\n\n{report}\n\nLink: https://docs.google.com/document/d/doc-1/edit"
+    raw = {"content": [{"text": text}], "structuredContent": {"result": text}}
+    result = normalize_workspace_result("inspect_doc_structure", raw, args)
+    data = result["data"]
+    assert data["response_truncated"] and data["references"] == []
+    assert len(data["text_matches"]["matches"]) == 50
+    name = "mcp_google_workspace_inspect_doc_structure"
+    saved = followup.extract_followup_data({name: result})[name]
+    assert saved["request"] == args
+    assert saved["text_matches"]["count"] == 55
+    assert saved["text_matches"]["truncated"] is True
+    assert saved["text_matches"]["matches"][0] == {"start_index": 1, "end_index": 5}
+    assert "spoof" not in json.dumps(saved)
+    _run_renderer_assertions(f"""
+const html = renderer.render({{{json.dumps(name)}: {json.dumps(result)}}});
+assert.ok(html.includes('55 text matches'));
+assert.ok(html.includes('Range 1–5'));
+""")
+    for change in ({"document_id": "other"}, {"tab_id": "t.2"}, {"find_text": "short"}, {"find_text": None}):
+        assert "text_matches" not in normalize_workspace_result("inspect_doc_structure", raw, args | change)["data"]
+    assert "text_matches" not in normalize_workspace_result("inspect_doc_structure", raw | {"isError": True}, args)["data"]
+
+
 @pytest.mark.parametrize("flag", [None, "false", "0", "true", "1", "yes"])
 def test_optional_server_requires_selected_mode_enable_and_secret(tmp_path, monkeypatch, flag):
     monkeypatch.setattr(config_loader, "get_project_root", lambda: tmp_path)
@@ -167,11 +244,11 @@ def test_gmail_draft_hints_and_search_prerequisite_reach_registered_schema():
     registry = discovery_helpers.TestMCPDiscoveryGraceful()._build_registry(client, tool_metadata=config['tool_metadata'])
     reader = registry.get_tool('mcp_google_workspace_get_gmail_message_content')
     assert 'Draft ID' in reader.description
-    assert 'in:drafts' in reader.description
+    assert 'draft_gmail_message(action=list)' in reader.description
     assert 'Draft ID' in reader.parameters['properties']['message_id']['description']
-    assert reader.prerequisite_tools == ['mcp_google_workspace_search_gmail_messages']
-    assert 'Returns a Draft ID' in registry.get_tool('mcp_google_workspace_draft_gmail_message').description
-    assert 'Show me that draft' in registry.get_tool('mcp_google_workspace_search_gmail_messages').description
+    assert reader.prerequisite_tools == ['mcp_google_workspace_search_gmail_messages', 'mcp_google_workspace_draft_gmail_message']
+    assert 'Show me that draft' in registry.get_tool('mcp_google_workspace_draft_gmail_message').description
+    assert 'group_by_thread=true' in registry.get_tool('mcp_google_workspace_search_gmail_messages').description
 
 
 @pytest.mark.parametrize('tool_name', ['send_gmail_message', 'draft_gmail_message'])
@@ -278,7 +355,7 @@ def test_draft_id_is_rejected_before_calling_message_endpoint(monkeypatch, draft
     monkeypatch.setattr(client, '_send_request', protocol)
     result = client.call_tool('get_gmail_message_content', {'message_id': draft_id})
     assert not result['ok']
-    assert 'Draft ID' in result['error'] and 'in:drafts' in result['error']
+    assert 'Draft ID' in result['error'] and "draft_gmail_message(action='list')" in result['error']
     protocol.assert_not_called()
     assert client.call_tool('get_gmail_message_content', {'message_id': '1abcdef0123456789'})['ok']
     assert protocol.call_args[0][1]['arguments']['message_id'] == '1abcdef0123456789'

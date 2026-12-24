@@ -32,8 +32,12 @@ _REQUEST_KEYS = frozenset({
     "source_sheet_name", "destination_spreadsheet_id", "insert_sheet_index", "shortcut_target_id",
     "preserve_context", "source_range", "paste_type", "destination_calendar_id", "send_updates",
     "page_id", "after", "raw", "include_validation", "priority", "only_if_no_attendees",
+    "group_by_thread", "find_text", "order_by", "single_events", "append", "contact_id",
 })
-_REQUEST_ID_LISTS = frozenset({"message_ids", "thread_ids", "add_label_ids", "remove_label_ids", "recurrence", "targets"})
+_REQUEST_ID_LISTS = frozenset({
+    "message_ids", "thread_ids", "add_label_ids", "remove_label_ids", "recurrence", "targets",
+    "event_types", "clear_fields",
+})
 _LINK = re.compile(r"https?://[^\s<>\"'\[\]]+")
 _HANDLE = re.compile(
     r"(?im)\b((?:File|Document|Spreadsheet|Presentation|Form|Message|Thread|Draft|"
@@ -47,6 +51,15 @@ _GMAIL_SEARCH_PAGE = re.compile(
     r"(?m)^📄 PAGINATION: To get the next page, call search_gmail_messages again "
     r"with page_token='([^'\s]{1,512})'\s*\Z"
 )
+_GMAIL_THREAD_ID = re.compile(
+    r"(?m)^(?:  [0-9]+\. (?=Thread)|     (?=Last))(Thread ID|Last Message ID): ([A-Za-z0-9_-]{1,512})$"
+)
+_GMAIL_THREAD_PAGE = re.compile(r"(?m)^Next page token: (\S{1,512})\s*\Z")
+_GMAIL_DRAFT_ROW = re.compile(
+    r"(?m)^- Draft ID: ([A-Za-z0-9_-]{1,512}) \| Message ID: ([A-Za-z0-9_-]{1,512}) "
+    r"\| Thread ID: ([A-Za-z0-9_-]{1,512})$"
+)
+_GMAIL_DRAFT_PAGE = re.compile(r"(?m)^More drafts available; pass page_token='([^'\s]{1,512})'\.\s*\Z")
 
 
 def normalize_labeled_ids(text: str) -> str:
@@ -54,19 +67,25 @@ def normalize_labeled_ids(text: str) -> str:
     return _HANDLE.sub(lambda match: match[0].rstrip(".") if match[1].lower().endswith("id") else match[0], text)
 
 
-def _workspace_references(tool_name: str, text: str) -> list[dict[str, str]]:
-    if tool_name == "search_gmail_messages":
-        # Headers and snippets can contain ID-like text. Use only Gmail's
-        # generated result lines and the final pagination footer.
-        page = _GMAIL_SEARCH_PAGE.search(text)
-        references = [
-            {"label": match[1], "id": match[2]}
-            for match in islice(_GMAIL_SEARCH_ID.finditer(text), 29 if page else 30)
-            if match[2] != "unknown"
-        ]
-        if page:
-            references.append({"label": "Next page token", "id": page[1]})
-        return references
+def _gmail_listing_references(text: str, *, drafts: bool, grouped: bool) -> list[dict[str, str]]:
+    # Only generated rows and terminal footers identify records. Subjects and
+    # snippets can themselves contain plausible IDs and pagination instructions.
+    if drafts:
+        page = _GMAIL_DRAFT_PAGE.search(text)
+        pairs = (pair for row in _GMAIL_DRAFT_ROW.finditer(text)
+                 for pair in zip(("Draft ID", "Message ID", "Thread ID"), row.groups()))
+    else:
+        page = (_GMAIL_THREAD_PAGE if grouped else _GMAIL_SEARCH_PAGE).search(text)
+        pattern = _GMAIL_THREAD_ID if grouped else _GMAIL_SEARCH_ID
+        pairs = ((row[1], row[2]) for row in pattern.finditer(text))
+    valid = ({"label": label, "id": value} for label, value in pairs if value not in {"unknown", "None"})
+    references = list(islice(valid, 29 if page else 30))
+    if page:
+        references.append({"label": "Next page token", "id": page[1]})
+    return references
+
+
+def _workspace_references(text: str) -> list[dict[str, str]]:
     return [{"label": match[1].strip(),
              "id": match[2].rstrip(".") if match[1].lower().endswith("id") else match[2]}
             for match in islice(_HANDLE.finditer(text), 30)]
@@ -244,6 +263,40 @@ def _page_integer(value: Any) -> bool:
     return type(value) is int and 0 <= value <= 2**63 - 1
 
 
+def _doc_text_matches(text: str, arguments: dict) -> dict | None:
+    """Recover provider UTF-16 offsets before a long structure report is clipped."""
+    document_id, needle = arguments.get("document_id"), arguments.get("find_text")
+    if not document_id or not isinstance(needle, str) or not needle.strip():
+        return None
+    prefix = f"Document structure analysis for {document_id}:\n\n"
+    suffix = f"\n\nLink: https://docs.google.com/document/d/{document_id}/edit"
+    if not text.startswith(prefix) or not text.endswith(suffix):
+        return None
+    try:
+        report = json.loads(text[len(prefix):-len(suffix)])
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(report, dict) or report.get("inspected_tab_id") != arguments.get("tab_id"):
+        return None
+    found = report.get("text_matches")
+    if not isinstance(found, dict):
+        return None
+    count, matches = found.get("count"), found.get("matches")
+    if (not _page_integer(count) or not isinstance(matches, list) or len(matches) != min(count, 50)
+            or found.get("truncated") is not (count > len(matches))):
+        return None
+    width = len(needle.encode("utf-16-le", errors="surrogatepass")) // 2
+    ranges = []
+    for match in matches:
+        if not isinstance(match, dict):
+            return None
+        start, end = match.get("start_index"), match.get("end_index")
+        if not _page_integer(start) or not _page_integer(end) or end - start != width:
+            return None
+        ranges.append({"start_index": start, "end_index": end})
+    return {"count": count, "matches": ranges, "truncated": count > len(ranges)}
+
+
 def _workspace_content_page(tool_name: str, text: str, arguments: dict) -> tuple[dict, str] | None:
     """Read only pinned, request-matched envelopes; body text is never authority.
 
@@ -351,12 +404,22 @@ def normalize_workspace_result(tool_name: str, result: dict, arguments: dict | N
         # longer has exact provider character positions, so omit its cursors.
         content_page = None
     text = without_image_bytes(text)
-    if tool_name == "search_gmail_messages":
+    drafts = tool_name == "draft_gmail_message" and (arguments or {}).get("action") == "list"
+    if tool_name == "search_gmail_messages" or drafts:
+        references = _gmail_listing_references(
+            text, drafts=drafts, grouped=(arguments or {}).get("group_by_thread") is True,
+        )
         # Keep the original preview text and avoid a second, compacted copy.
+        if structured == {"result": text}:
+            structured = None
+    elif tool_name == "inspect_doc_structure" and (arguments or {}).get("find_text"):
+        # The JSON may contain ID-like strings from the document itself.
+        references = []
         if structured == {"result": text}:
             structured = None
     else:
         text = normalize_labeled_ids(text)
+        references = _workspace_references(text)
     if isinstance(structured, str):
         structured = normalize_labeled_ids(structured)
     head = text.lstrip()
@@ -376,12 +439,16 @@ def normalize_workspace_result(tool_name: str, result: dict, arguments: dict | N
         "response_text": text[:16000], "response_truncated": len(text) > 16000,
         "links": workspace_links(text, content_links_untrusted=tool_name not in _RECEIPT_LINK_TOOLS, auth_required=auth_required),
         "content_links_untrusted": tool_name not in _RECEIPT_LINK_TOOLS,
-        "references": _workspace_references(tool_name, text),
+        "references": references,
         "external_content_trust": "untrusted",
     }
     if request_counts:
         data["request_list_counts"] = request_counts
         data["request_lists_truncated"] = request_truncated
+    if tool_name == "inspect_doc_structure" and not failed:
+        matches = _doc_text_matches(text, arguments or {})
+        if matches is not None:
+            data["text_matches"] = matches
     if content_page and not failed:
         page, body = content_page
         data["page_body"] = body[:16000]
@@ -477,10 +544,20 @@ def project_workspace_data(result: dict, *, max_chars: int = 4500) -> dict:
         "links", "artifacts", "stash_error", "google_ok", "response_truncated", "external_content_trust",
         "content_links_untrusted", "batch_outcomes", "google_export_ok", "download_ok", "download_error",
         "request_list_counts", "request_lists_truncated", "image_delivery", "next_sync_token", "next_sync_token_unavailable",
-        "new_series_id", "pagination",
+        "new_series_id", "pagination", "text_matches",
     ) if key in payload}
     projected = deepcopy(projected)
     trimmed = any(projected[key] != payload[key] for key in projected)
+    # The cursor sits after up to 29 handles. Keep it through both the
+    # generic 20-item list bound and the tighter serialized follow-up budget.
+    references = payload.get("references")
+    if (isinstance(references, list) and references and isinstance(references[-1], dict)
+            and references[-1].get("label") == "Next page token" and len(references) > 20):
+        projected["references"][-1] = _bounded(references[-1])
+    found = projected.get("text_matches")
+    if (isinstance(found, dict) and isinstance(found.get("matches"), list)
+            and found.get("count") != len(found["matches"])):
+        found["truncated"] = True
     # Revalidate old persisted requests too; generic list clipping loses original
     # counts and cannot distinguish a complete list from its first 20 entries.
     if isinstance(payload.get("request"), dict):
@@ -587,8 +664,15 @@ def project_workspace_data(result: dict, *, max_chars: int = 4500) -> dict:
         trimmed = True
     for key in ("links", "references", "artifacts"):
         while size() > max_chars and projected.get(key):
-            projected[key].pop()
+            items = projected[key]
+            keep_cursor = (key == "references" and len(items) > 1 and isinstance(items[-1], dict)
+                           and items[-1].get("label") == "Next page token")
+            items.pop(-2 if keep_cursor else -1)
             trimmed = True
+    if isinstance(found, dict) and isinstance(found.get("matches"), list):
+        while size() > max_chars and found["matches"]:
+            found["matches"].pop()
+            found["truncated"] = trimmed = True
     while size() > max_chars and projected.get("request"):
         removed, _ = projected["request"].popitem()
         if removed in _REQUEST_ID_LISTS and "request_lists_truncated" in projected:
@@ -600,7 +684,7 @@ def project_workspace_data(result: dict, *, max_chars: int = 4500) -> dict:
                 "request", "external_content_trust", "tool", "source", "content_links_untrusted",
                 "response_truncated", "authentication_required", "google_ok", "google_export_ok", "download_ok",
                 "request_list_counts", "request_lists_truncated", "batch_outcomes", "image_delivery",
-                "next_sync_token", "next_sync_token_unavailable", "new_series_id", "pagination", "ok"):
+                "next_sync_token", "next_sync_token_unavailable", "new_series_id", "pagination", "text_matches", "ok"):
         if size() <= max_chars:
             break
         if key in projected:
@@ -643,8 +727,10 @@ def extend_workspace_schema(tool_name: str, parameters: dict, description: str) 
                      "Google list_contacts/search_contacts inspect a separate Google address book; "
                      "no Google or memory match does not mean the local alias is missing. "
                      "Explicit recipient addresses are supported without a saved contact.")
-        hints.append("Use this tool for 'use Gmail to email Boss'." if tool_name == "send_gmail_message"
-                     else "Use this tool for 'draft a Gmail email to Boss'; it creates an unsent draft.")
+        hints.append("Use this tool for 'use Gmail to email Boss'. To send an existing draft unchanged, "
+                     "pass only draft_id." if tool_name == "send_gmail_message"
+                     else "Use action=create for 'draft a Gmail email to Boss'. Use action=list to find "
+                     "drafts and their Message IDs, update to revise, or delete to permanently discard.")
     if tool_name in {"list_contacts", "search_contacts", "get_contact"}:
         hints.append("Reads Google Contacts, not Jarvis config/contacts.json or conversational memory. "
                      "Use email_contacts to inspect Jarvis local aliases shared by send_email and "
@@ -652,8 +738,8 @@ def extend_workspace_schema(tool_name: str, parameters: dict, description: str) 
                      "email alias is missing.")
     if tool_name == "get_gmail_message_content" and "message_id" in props:
         props["message_id"]["description"] = (
-            "Gmail Message ID from search_gmail_messages. A Draft ID (r123456789) is not a Message ID; "
-            "resolve drafts with a Gmail search using in:drafts and the known subject first."
+            "Gmail Message ID from search_gmail_messages or draft_gmail_message(action='list'). "
+            "For a draft, match its Draft ID and read the current Message ID from that row."
         )
     if tool_name in {"send_gmail_message", "draft_gmail_message"} and "attachments" in props:
         props["attachments"]["description"] = (
@@ -715,7 +801,8 @@ def prepare_workspace_transfer(client, tool_name: str, arguments: dict):
 
     upstream = dict(arguments)
     if tool_name == "get_gmail_message_content" and re.fullmatch(r"r-?\d+", str(upstream.get("message_id", ""))):
-        raise ValueError("message_id is a Draft ID. Search Gmail with in:drafts and the known subject, then read the returned Message ID with get_gmail_message_content")
+        raise ValueError("message_id is a Draft ID. Call draft_gmail_message(action='list'), match the Draft ID, "
+                         "then read its current Message ID with get_gmail_message_content")
     if "file_path" in upstream:
         raise ValueError("Use stash_ref for a Jarvis file; container paths are supplied only by staging")
     for key in ("fileUrl", "file_url"):

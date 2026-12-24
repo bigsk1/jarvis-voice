@@ -16,7 +16,7 @@
       "default": ""
     },
     "forecast_days": 3,
-    "cold_threshold_f": 32,
+    "cold_threshold_f": 26,
     "freeze_threshold_f": 32,
     "heat_threshold_f": 95,
     "wind_threshold_mph": 25,
@@ -28,7 +28,7 @@
     "forecast_conditions": ["forecast unavailable", "forecast unavailable", "forecast unavailable"],
     "forecast_precip_probs": ["n/a", "n/a", "n/a"],
     "forecast_wind_maxes": ["n/a", "n/a", "n/a"],
-    "storm_keywords": "thunderstorm, hail, freezing rain, snow, heavy rain",
+    "storm_keywords": "thunderstorm, hail, freezing rain, snow",
     "cold_alert_status": "Not triggered",
     "cold_alert_reason": "Cold threshold not met or forecast data unavailable.",
     "cold_alert_duplicate_suppressed": false,
