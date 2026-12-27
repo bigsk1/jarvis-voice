@@ -47,7 +47,7 @@ Official dependency: [socket.io-client 4.7.2 on npm](https://www.npmjs.com/packa
 
 ## Reproduce a package
 
-Use a fresh checkout of the exact standalone commit, or unpack the matching source archive, with Node.js 22 and npm. Local packaging was verified with Node 22.23.2 and npm 12.0.2 on Linux. CI uses Node 22 on Ubuntu.
+Use a fresh checkout of the exact standalone commit, or unpack the matching source archive. Use npm with Node.js 22.15 or later in 22.x, or Node.js 24+. CI uses Node 22 on Ubuntu.
 
 ```sh
 npm ci
@@ -74,11 +74,13 @@ Retain the source commit, source archive, installer, version, and SHA-256 checks
 
 Keep `web-ext` pinned with its lockfile for reproducible linting and packaging; review compatible updates to its transitive dependencies as well. The separate Socket.IO 4.7.2 pin reproduces the official runtime bundle, source map, and license submitted for review. Updating build tools alone does not change that bundle or require a new signed extension release.
 
-Three advisory matches need their actual call paths checked when the toolchain changes:
+Both `npm run lint` and `npm run build` preload `scripts/domutils-compat.mjs` during linting. Running `web-ext lint` directly skips that step. The patched [domutils 4](https://github.com/fb55/domutils/releases/tag/v4.0.0) dropped the `isTag` export that `css-select` and `cheerio-select` use. A [Node module hook](https://nodejs.org/api/module.html#moduleregisterhooksoptions) restores that export from `domhandler` for those two packages. Remove the hook and direct DOM dependencies when the linter supports domutils 4 natively. Check both HTML selector tests before removing the overrides for domutils, css-what and parse5.
 
-- [GHSA-g3hv-75wg-m249](https://github.com/isaacs/minimatch/security/advisories/GHSA-g3hv-75wg-m249) describes modern minimatch preprocessing absent from the locked 3.1.5 implementation. Do not force a major-version override into consumers expecting the 3.x API.
+Review the remaining overrides and advisory matches when the toolchain changes.
+
+- Only `multimatch` uses the minimatch 11 override. ESLint still expects the 3.x API. [GHSA-g3hv-75wg-m249](https://github.com/isaacs/minimatch/security/advisories/GHSA-g3hv-75wg-m249) describes preprocessing absent from the locked 3.1.5 implementation.
 - [GHSA-gcqx-w48m-w2h4](https://github.com/TehShrike/deepmerge/issues/273) concerns attacker-controlled merge data. In this integration, `addons-linter` uses deepmerge to patch bundled Firefox schemas with fixed data; the extension files being linted are not merge inputs.
-- [GHSA-96hv-2xvq-fx4p](https://github.com/websockets/ws/security/advisories/GHSA-96hv-2xvq-fx4p) concerns the Node `ws` receiver. Socket.IO's browser bundle uses Firefox's native WebSocket instead. Node dependencies are excluded from the installer, and the build scripts do not run a Node Socket.IO client.
+- The `ws` override updates the [Node receiver](https://github.com/websockets/ws/security/advisories/GHSA-96hv-2xvq-fx4p) under `engine.io-client`. Socket.IO's browser bundle uses Firefox's native WebSocket. Node dependencies are excluded from the installer.
 
 These are scoped reachability assessments, not a general exemption for development dependencies. Revisit them if schema inputs, Node execution, vendoring, or packaging change.
 

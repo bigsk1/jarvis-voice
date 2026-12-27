@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.1
+
+- Talk now waits 2.2 seconds after you stop speaking before sending your question, up from 1.2 seconds. This gives you more time to pause mid-sentence.
+- Update Firefox packaging and linting dependencies to address security advisories. The extension requests no new permissions.
+
 ## 0.6.0
 
 - Add optional **Speak to interrupt** in Talk. Speak naturally during a reply to stop playback and send the next utterance through the existing conversation and tool routing, without a trigger phrase.

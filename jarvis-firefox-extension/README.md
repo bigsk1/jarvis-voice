@@ -32,7 +32,7 @@ Replies support headings, ordered/unordered lists with nesting, fenced code, bol
 - Firefox **140 or newer**.
 - A reachable **Jarvis Web** server with Companion API **1** and authenticated sockets. Use the Web chat server address, commonly port `5001`, rather than the separate FastAPI server on `8880`.
 - Page-text upload requires `extension.features.text` on that server (restart Jarvis Web after updating). Older servers still support chat, screenshots, and image URLs.
-- Node.js **22 or newer** and npm to install development dependencies or build the package.
+- Node.js **22.15 or later in 22.x, or 24+**, and npm for development and packaging. Use `npm run lint` so the [HTML selector compatibility fix](REVIEW.md#dependency-review-boundaries) loads.
 
 The extension checks `/api/status` for the capability contract and rejects servers that lack Companion API 1 before sending chat content. Missing `features.text` does not block that connection; Capture then takes a screenshot only. The contract is independent of the extension and Jarvis release numbers.
 
@@ -110,7 +110,7 @@ Image staging does not fetch the image, copy browser cookies, or upload image by
 
 ## Hands-free Talk
 
-For sidebar Talk, first open **Settings → Microphone setup**, click **Allow microphone**, and approve Firefox's prompt. Keep that setup tab open. With an empty draft, click **Talk** below the composer, speak, and pause for about 1.2 seconds. Jarvis transcribes and sends your question, speaks its reply, then listens again. Speech is sent automatically. Your transcripts and answers remain in ordinary conversation history. Talk works in both the sidebar and pop-out; only one extension view can own a session at a time.
+For sidebar Talk, first open **Settings → Microphone setup**, click **Allow microphone**, and approve Firefox's prompt. Keep that setup tab open. With an empty draft, click **Talk** below the composer, speak, and pause for about 2.2 seconds. Jarvis transcribes and sends your question, speaks its reply, then listens again. Speech is sent automatically. Your transcripts and answers remain in ordinary conversation history. Talk works in both the sidebar and pop-out; only one extension view can own a session at a time.
 
 - **Pause** stops playback and releases the microphone. Submitted work can finish silently. **Resume** continues without replaying that answer.
 - **Interrupt to speak** stops playback, requests cancellation of unfinished work, and waits for it to settle before listening.

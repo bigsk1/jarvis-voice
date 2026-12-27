@@ -1,21 +1,32 @@
 {
   "name": "jarvis-firefox-extension",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "private": true,
   "type": "module",
   "description": "A Firefox companion for your Jarvis server",
   "scripts": {
     "test": "node --test tests/*.test.js",
-    "lint": "web-ext lint --self-hosted --source-dir . --ignore-files node_modules package.json package-lock.json tests scripts README.md REVIEW.md CHANGELOG.md .github updates.json assets/jarvis-firefox-extension.jpg web-ext-artifacts web-ext.config.mjs",
+    "lint": "node scripts/package.mjs --lint",
     "build": "node scripts/package.mjs",
     "bump": "node scripts/version.mjs",
     "vendor": "node scripts/vendor.mjs"
   },
   "devDependencies": {
+    "domhandler": "6.0.1",
+    "domutils": "4.1.2",
     "socket.io-client": "4.7.2",
-    "web-ext": "10.8.0"
+    "web-ext": "10.10.0"
   },
   "engines": {
-    "node": ">=22"
+    "node": "^22.15.0 || >=24"
+  },
+  "overrides": {
+    "domutils": "$domutils",
+    "css-what": "8.1.0",
+    "parse5": "8.1.1",
+    "ws": "8.23.4",
+    "multimatch": {
+      "minimatch": "11.0.28"
+    }
   }
 }
